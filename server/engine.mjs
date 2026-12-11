@@ -10,10 +10,14 @@ import {
   checkTcpPort,
   detectClashVerge,
   getNetworkInfo,
+  isLaunchAtLoginEnabled,
   isPrivateOrLoopback,
+  setLaunchAtLogin,
   SleepPreventer,
 } from './network.mjs';
 import { MihomoClient } from './mihomo-client.mjs';
+import { sanitizeDomainList } from './pac.mjs';
+import { hashPin } from './security.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -36,6 +40,12 @@ const OVERWRITE_TOP_KEYS = new Set([
   'ipv6',
   'mode',
 ]);
+
+export function isBannerNode(name) {
+  return /无法使用|更新订阅|剩余流量|到期|官网|套餐|公告|域名|通知|重置|购买|流量|过期|客服/i.test(
+    String(name || '')
+  );
+}
 
 /**
  * 安全地为任意 Clash/Mihomo 订阅 YAML 注入独立的非 root 安全运行配置
@@ -128,9 +138,10 @@ export class ShadowBridgeEngine {
     this.config = this.loadConfig();
     this.sleepPreventer = new SleepPreventer();
 
-    // 统一 LAN TCP 转发网关（对外监听 0.0.0.0:proxyPort，安全限制仅允许局域网设备访问）
+    // 统一 LAN TCP 转发网关（对外监听 0.0.0.0:proxyPort，限制仅局域网私网且未拉黑的设备访问）
     this.relayServer = null;
     this.activeSockets = new Set();
+    this.socketsByIp = new Map(); // ip -> Set<Socket>
     this.clients = new Map(); // ip -> { ip, activeConnections, totalConnections, bytesUp, bytesDown, lastSeen }
 
     // 独立 Mihomo 子进程
@@ -139,6 +150,18 @@ export class ShadowBridgeEngine {
     this.lastError = null;
     this.clashVergeInfo = null;
     this.startedAt = Date.now();
+
+    // 健康巡检与自动故障切换状态
+    this.healthTimer = null;
+    this.healthBusy = false;
+    this.health = {
+      lastCheckAt: null,
+      healthy: null,
+      lastLatencyMs: null,
+      consecutiveFailures: 0,
+      lastFailoverAt: null,
+      lastFailoverNote: null,
+    };
   }
 
   loadConfig() {
@@ -149,10 +172,17 @@ export class ShadowBridgeEngine {
       uiPort: 17899,
       subscriptionUrl: '',
       preventSleep: false,
+      autoFailover: true,
       lastSubUpdatedAt: null,
       subUserInfo: null,
       preferredMode: 'rule',
       selectedNodes: {},
+      deviceAliases: {},
+      blockedIps: [],
+      pacDirectDomains: [],
+      pinEnabled: false,
+      pinSalt: '',
+      pinHash: '',
     };
 
     try {
@@ -200,17 +230,18 @@ export class ShadowBridgeEngine {
     return this.clashVergeInfo?.mixedPort || 7897;
   }
 
+  isIpBlocked(ip) {
+    return Array.isArray(this.config.blockedIps) && this.config.blockedIps.includes(ip);
+  }
+
   pushLog(line) {
     const entry = `[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${line}`;
     this.mihomoLogs.push(entry);
-    if (this.mihomoLogs.length > 150) {
-      this.mihomoLogs.splice(0, this.mihomoLogs.length - 150);
+    if (this.mihomoLogs.length > 180) {
+      this.mihomoLogs.splice(0, this.mihomoLogs.length - 180);
     }
   }
 
-  /**
-   * 链接 Clash Verge 的 GeoIP/GeoSite 数据库，避免独立模式首次启动耗时下载
-   */
   linkGeoDatabases() {
     const files = ['Country.mmdb', 'geoip.dat', 'geosite.dat', 'ASN.mmdb'];
     for (const file of files) {
@@ -230,9 +261,6 @@ export class ShadowBridgeEngine {
     }
   }
 
-  /**
-   * 尝试从 Clash Verge 已缓存的当前 profile 复制订阅配置（作为离线回退或快速导入）
-   */
   importFromClashVergeProfile() {
     const profilesYaml = path.join(CLASH_VERGE_SUPPORT_DIR, 'profiles.yaml');
     if (!fs.existsSync(profilesYaml)) {
@@ -254,9 +282,6 @@ export class ShadowBridgeEngine {
     return { source: 'clash-verge-cache', size: raw.length };
   }
 
-  /**
-   * 拉取远程订阅链接（自动直连，失败且 Clash Verge 运行时自动通过 Clash Verge 代理拉取）
-   */
   async updateSubscription(urlOverride = null) {
     const subUrl = (urlOverride || this.config.subscriptionUrl || '').trim();
     if (!subUrl) {
@@ -358,9 +383,6 @@ export class ShadowBridgeEngine {
     };
   }
 
-  /**
-   * 启动独立 Mihomo 内核进程
-   */
   async startStandaloneMihomo() {
     await this.stopStandaloneMihomo();
 
@@ -374,7 +396,7 @@ export class ShadowBridgeEngine {
       if (this.config.subscriptionUrl) {
         try {
           await this.updateSubscription(this.config.subscriptionUrl);
-          return; // updateSubscription 已触发重启
+          return;
         } catch (err) {
           this.pushLog(`在线订阅拉取失败，尝试从 Clash Verge 本地缓存导入：${err.message}`);
           this.importFromClashVergeProfile();
@@ -393,7 +415,6 @@ export class ShadowBridgeEngine {
     });
     fs.writeFileSync(this.patchedCfgPath, patched, { mode: 0o600 });
 
-    // 先做语法和配置校验，避免错误配置拉起空进程
     try {
       await execFileAsync(CLASH_VERGE_APP_BIN, ['-t', '-d', this.mihomoDir, '-f', this.patchedCfgPath], { timeout: 10000 });
     } catch (err) {
@@ -433,7 +454,6 @@ export class ShadowBridgeEngine {
       }
     });
 
-    // 等待 Unix Socket 和内部代理端口就绪
     const deadline = Date.now() + 8000;
     const client = new MihomoClient(this.standaloneSockPath);
     while (Date.now() < deadline) {
@@ -465,19 +485,152 @@ export class ShadowBridgeEngine {
     this.saveConfig({ selectedNodes });
   }
 
-  /**
-   * 独立内核启动后，恢复上次选中的节点；若默认落在机场公告/失效占位节点上，自动同步 Clash Verge 当前节点或测速选最优节点
-   */
-  async ensureWorkingNodesSelected(client) {
-    const isBannerNode = (name) =>
-      /无法使用|更新订阅|剩余流量|到期|官网|套餐|公告|域名|通知|重置|购买|流量|过期|客服/i.test(String(name || ''));
+  findPrimaryGroupName(proxiesMap) {
+    const preferredGroups = ['Proxy', '节点选择', 'PROXY', 'Select'];
+    return (
+      preferredGroups.find((g) => proxiesMap[g]?.type === 'Selector' && Array.isArray(proxiesMap[g].all)) ||
+      Object.keys(proxiesMap).find((k) => proxiesMap[k]?.type === 'Selector' && Array.isArray(proxiesMap[k].all) && k !== 'GLOBAL') ||
+      null
+    );
+  }
 
+  /**
+   * 对指定策略组（默认主策略组）执行真实 HTTPS 批量测速，并自动切换到延迟最低的可用真实节点
+   */
+  async autoSelectFastestNode(groupOverride = null, { reason = 'manual' } = {}) {
+    const client = this.getMihomoClient();
+    const proxiesRes = await client.getProxies();
+    const all = proxiesRes?.proxies || {};
+    const groupName = groupOverride || this.findPrimaryGroupName(all);
+    if (!groupName || !all[groupName]) {
+      throw new Error('未找到可测速的策略组');
+    }
+
+    const previousNode = all[groupName].now || '';
+    const delays = await client.testGroupDelay(groupName, 'https://www.gstatic.com/generate_204', 5000);
+    const candidates = Object.entries(delays || {})
+      .filter(
+        ([name, ms]) =>
+          typeof ms === 'number' &&
+          ms > 0 &&
+          !isBannerNode(name) &&
+          name !== 'DIRECT' &&
+          name !== 'REJECT' &&
+          all[groupName].all?.includes(name)
+      )
+      .sort((a, b) => a[1] - b[1]);
+
+    if (candidates.length === 0) {
+      throw new Error('测速完成，但未发现可用的 HTTPS 代理节点，请检查网络或更新订阅');
+    }
+
+    const [bestName, bestDelay] = candidates[0];
+    await client.selectProxy(groupName, bestName);
+    this.recordSelectedNode(groupName, bestName);
+
+    if (reason === 'failover') {
+      try {
+        await client.closeAllConnections();
+      } catch {
+        // ignore
+      }
+      this.health.lastFailoverAt = new Date().toISOString();
+      this.health.lastFailoverNote = `${previousNode || '原节点'} 超时，已自动切换至 ${bestName} (${bestDelay}ms)`;
+    }
+
+    this.health.healthy = true;
+    this.health.lastLatencyMs = bestDelay;
+    this.health.consecutiveFailures = 0;
+    this.health.lastCheckAt = new Date().toISOString();
+
+    this.pushLog(
+      `${reason === 'failover' ? '故障自动切换' : '一键优选节点'}：${groupName} -> ${bestName} (${bestDelay}ms)`
+    );
+
+    return {
+      ok: true,
+      group: groupName,
+      previousNode,
+      selectedNode: bestName,
+      delayMs: bestDelay,
+      testedCount: candidates.length,
+      topCandidates: candidates.slice(0, 5).map(([name, delayMs]) => ({ name, delayMs })),
+    };
+  }
+
+  /**
+   * 后台定期巡检当前出口节点的真实 HTTPS 连通性；连续失败 2 次自动故障切换到最快节点
+   */
+  startHealthMonitor() {
+    this.stopHealthMonitor();
+    this.healthTimer = setInterval(() => {
+      this.runHealthCheck().catch(() => {});
+    }, 60 * 1000);
+    // 启动后 12 秒做一次静默首检
+    setTimeout(() => {
+      this.runHealthCheck().catch(() => {});
+    }, 12 * 1000);
+  }
+
+  stopHealthMonitor() {
+    if (this.healthTimer) {
+      clearInterval(this.healthTimer);
+      this.healthTimer = null;
+    }
+  }
+
+  async runHealthCheck() {
+    if (this.healthBusy || !this.config.autoFailover || !this.relayServer) return;
+    this.healthBusy = true;
+    try {
+      const client = this.getMihomoClient();
+      const [cfg, proxiesRes] = await Promise.all([client.getConfigs(), client.getProxies()]);
+      const mode = String(cfg?.mode || 'rule').toLowerCase();
+      if (mode === 'direct') return;
+
+      const all = proxiesRes?.proxies || {};
+      const mainGroup = this.findPrimaryGroupName(all);
+      if (!mainGroup) return;
+      const currentNode = all[mainGroup]?.now;
+      if (!currentNode || currentNode === 'DIRECT' || currentNode === 'REJECT') return;
+
+      this.health.lastCheckAt = new Date().toISOString();
+      try {
+        const res = await client.testProxyDelay(currentNode, 'https://www.gstatic.com/generate_204', 4500);
+        if (typeof res?.delay === 'number' && res.delay > 0) {
+          this.health.healthy = true;
+          this.health.lastLatencyMs = res.delay;
+          this.health.consecutiveFailures = 0;
+          return;
+        }
+        throw new Error('无效延迟');
+      } catch {
+        this.health.healthy = false;
+        this.health.lastLatencyMs = null;
+        this.health.consecutiveFailures += 1;
+        this.pushLog(`节点巡检异常：${currentNode} 连续失败 ${this.health.consecutiveFailures} 次`);
+
+        if (this.health.consecutiveFailures >= 2) {
+          try {
+            await this.autoSelectFastestNode(mainGroup, { reason: 'failover' });
+          } catch (err) {
+            this.pushLog(`自动故障切换失败：${err.message}`);
+          }
+        }
+      }
+    } catch {
+      // core not ready
+    } finally {
+      this.healthBusy = false;
+    }
+  }
+
+  async ensureWorkingNodesSelected(client) {
     try {
       const proxiesRes = await client.getProxies();
       const all = proxiesRes?.proxies || {};
       const saved = this.config.selectedNodes || {};
 
-      // 1. 恢复用户历史选择
       for (const [group, nodeName] of Object.entries(saved)) {
         if (all[group]?.all?.includes(nodeName) && all[group].now !== nodeName) {
           try {
@@ -489,12 +642,7 @@ export class ShadowBridgeEngine {
         }
       }
 
-      // 2. 找到主策略组
-      const preferredGroups = ['Proxy', '节点选择', 'PROXY', 'Select'];
-      const mainGroupName =
-        preferredGroups.find((g) => all[g]?.type === 'Selector' && Array.isArray(all[g].all)) ||
-        Object.keys(all).find((k) => all[k]?.type === 'Selector' && Array.isArray(all[k].all) && k !== 'GLOBAL');
-
+      const mainGroupName = this.findPrimaryGroupName(all);
       if (!mainGroupName) return;
       const updatedProxies = (await client.getProxies())?.proxies || {};
       const groupObj = updatedProxies[mainGroupName];
@@ -505,7 +653,6 @@ export class ShadowBridgeEngine {
         return;
       }
 
-      // 3. 若本机 Clash Verge 正在运行且选了一个真实节点，优先同步它
       if (this.clashVergeInfo?.running) {
         try {
           const cvProxies = (await new MihomoClient(CLASH_VERGE_RUNTIME_SOCK).getProxies())?.proxies || {};
@@ -521,20 +668,10 @@ export class ShadowBridgeEngine {
         }
       }
 
-      // 4. 若当前默认节点是公告占位节点，执行策略组测速并自动切换到最低延迟节点
       if (!current || isBannerNode(current)) {
         this.pushLog(`检测到默认节点 "${current}" 为提示项，正在自动测速优选可用节点...`);
         try {
-          const delays = await client.testGroupDelay(mainGroupName, 'https://www.gstatic.com/generate_204', 4500);
-          const candidates = Object.entries(delays || {})
-            .filter(([name, ms]) => typeof ms === 'number' && ms > 0 && !isBannerNode(name) && name !== 'DIRECT' && name !== 'REJECT')
-            .sort((a, b) => a[1] - b[1]);
-          if (candidates.length > 0) {
-            const [bestName, bestDelay] = candidates[0];
-            await client.selectProxy(mainGroupName, bestName);
-            this.recordSelectedNode(mainGroupName, bestName);
-            this.pushLog(`已自动优选最快节点：${mainGroupName} -> ${bestName} (${bestDelay}ms)`);
-          }
+          await this.autoSelectFastestNode(mainGroupName, { reason: 'init' });
         } catch (err) {
           this.pushLog(`自动测速优选未完成：${err.message}`);
         }
@@ -575,9 +712,6 @@ export class ShadowBridgeEngine {
     }
   }
 
-  /**
-   * 启动统一 LAN TCP 代理转发网关（0.0.0.0:proxyPort -> 当前活跃引擎端口）
-   */
   async startLanGateway() {
     if (this.relayServer) return;
     const listenPort = Number(this.config.proxyPort);
@@ -586,7 +720,7 @@ export class ShadowBridgeEngine {
       const rawIp = clientSocket.remoteAddress || '';
       const clientIp = rawIp.startsWith('::ffff:') ? rawIp.slice(7) : rawIp;
 
-      if (!isPrivateOrLoopback(clientIp)) {
+      if (!isPrivateOrLoopback(clientIp) || this.isIpBlocked(clientIp)) {
         clientSocket.destroy();
         return;
       }
@@ -596,6 +730,14 @@ export class ShadowBridgeEngine {
 
       this.activeSockets.add(clientSocket);
       this.activeSockets.add(upstream);
+
+      let ipSet = this.socketsByIp.get(clientIp);
+      if (!ipSet) {
+        ipSet = new Set();
+        this.socketsByIp.set(clientIp, ipSet);
+      }
+      ipSet.add(clientSocket);
+      ipSet.add(upstream);
 
       let rec = this.clients.get(clientIp);
       if (!rec) {
@@ -637,6 +779,12 @@ export class ShadowBridgeEngine {
         rec.activeConnections = Math.max(0, rec.activeConnections - 1);
         this.activeSockets.delete(clientSocket);
         this.activeSockets.delete(upstream);
+        const s = this.socketsByIp.get(clientIp);
+        if (s) {
+          s.delete(clientSocket);
+          s.delete(upstream);
+          if (s.size === 0) this.socketsByIp.delete(clientIp);
+        }
         if (!clientSocket.destroyed) clientSocket.destroy();
         if (!upstream.destroyed) upstream.destroy();
       };
@@ -664,11 +812,88 @@ export class ShadowBridgeEngine {
       try { sock.destroy(); } catch {}
     }
     this.activeSockets.clear();
+    this.socketsByIp.clear();
     if (!this.relayServer) return;
     const srv = this.relayServer;
     this.relayServer = null;
     await new Promise((resolve) => srv.close(() => resolve()));
     this.pushLog('局域网代理网关已关闭');
+  }
+
+  setDeviceAlias(ip, alias) {
+    const cleanIp = String(ip || '').trim();
+    if (!net.isIP(cleanIp)) throw new Error('无效的 IP 地址');
+    const cleanAlias = String(alias || '').trim().slice(0, 32);
+    const deviceAliases = { ...(this.config.deviceAliases || {}) };
+    if (cleanAlias) {
+      deviceAliases[cleanIp] = cleanAlias;
+    } else {
+      delete deviceAliases[cleanIp];
+    }
+    this.saveConfig({ deviceAliases });
+    return deviceAliases;
+  }
+
+  setIpBlocked(ip, blocked) {
+    const cleanIp = String(ip || '').trim();
+    if (!net.isIP(cleanIp)) throw new Error('无效的 IP 地址');
+    if (cleanIp === '127.0.0.1' || cleanIp === '::1') {
+      throw new Error('不能封禁本机回环地址');
+    }
+    const set = new Set(this.config.blockedIps || []);
+    if (blocked) {
+      set.add(cleanIp);
+      // 立即断开该设备当前所有活跃转发连接
+      const sockets = this.socketsByIp.get(cleanIp);
+      if (sockets) {
+        for (const s of sockets) {
+          try { s.destroy(); } catch {}
+        }
+        this.socketsByIp.delete(cleanIp);
+      }
+      this.pushLog(`已封禁局域网设备：${cleanIp}`);
+    } else {
+      set.delete(cleanIp);
+      this.pushLog(`已解除封禁设备：${cleanIp}`);
+    }
+    const blockedIps = Array.from(set);
+    this.saveConfig({ blockedIps });
+    return blockedIps;
+  }
+
+  setPacDirectDomains(domains) {
+    const cleaned = sanitizeDomainList(domains);
+    this.saveConfig({ pacDirectDomains: cleaned });
+    this.pushLog(`已更新自定义 PAC 直连域名（${cleaned.length} 条）`);
+    return cleaned;
+  }
+
+  setAutoFailover(enabled) {
+    this.saveConfig({ autoFailover: Boolean(enabled) });
+    this.pushLog(enabled ? '已开启节点健康巡检与自动故障切换' : '已关闭自动故障切换');
+    return Boolean(enabled);
+  }
+
+  setPinProtection({ enabled, pin = '' }) {
+    if (!enabled) {
+      this.saveConfig({ pinEnabled: false, pinSalt: '', pinHash: '' });
+      this.pushLog('已关闭控制台 PIN 码保护');
+      return { pinEnabled: false };
+    }
+    const cleanPin = String(pin || '').trim();
+    if (!/^[a-zA-Z0-9]{4,16}$/.test(cleanPin)) {
+      throw new Error('PIN 码需为 4～16 位数字或字母');
+    }
+    const { salt, hash } = hashPin(cleanPin);
+    this.saveConfig({ pinEnabled: true, pinSalt: salt, pinHash: hash });
+    this.pushLog('已开启控制台局域网访问 PIN 码保护');
+    return { pinEnabled: true };
+  }
+
+  setLaunchAtLoginEnabled(enabled) {
+    const active = setLaunchAtLogin(Boolean(enabled), this.projectRoot);
+    this.pushLog(active ? '已开启 macOS 登录自动静默启动' : '已取消登录自动启动');
+    return active;
   }
 
   async start() {
@@ -694,6 +919,8 @@ export class ShadowBridgeEngine {
     if (this.config.sharingEnabled) {
       await this.startLanGateway();
     }
+
+    this.startHealthMonitor();
   }
 
   async setSharingEnabled(enabled) {
@@ -730,11 +957,11 @@ export class ShadowBridgeEngine {
       }
     }
 
-    // 重置存量转发连接，立即切到新上游
     for (const sock of this.activeSockets) {
       try { sock.destroy(); } catch {}
     }
     this.activeSockets.clear();
+    this.socketsByIp.clear();
     return this.getStatus();
   }
 
@@ -787,21 +1014,8 @@ export class ShadowBridgeEngine {
       coreVersion = ver?.version || null;
       mihomoMode = String(cfg?.mode || 'rule').toLowerCase();
       const proxies = proxiesRes?.proxies || {};
-      const preferredGroupNames = ['Proxy', '节点选择', 'PROXY', 'Select', 'GLOBAL'];
-      for (const g of preferredGroupNames) {
-        if (proxies[g] && Array.isArray(proxies[g].all)) {
-          currentGroup = g;
-          currentNode = proxies[g].now || null;
-          break;
-        }
-      }
-      if (!currentGroup) {
-        const firstSel = Object.entries(proxies).find(([, v]) => v.type === 'Selector' && Array.isArray(v.all));
-        if (firstSel) {
-          currentGroup = firstSel[0];
-          currentNode = firstSel[1].now || null;
-        }
-      }
+      currentGroup = this.findPrimaryGroupName(proxies);
+      currentNode = currentGroup ? proxies[currentGroup]?.now || null : null;
       nodeCount = Object.values(proxies).filter(
         (v) => !Array.isArray(v.all) && !['Direct', 'Reject', 'RejectDrop', 'Pass', 'Compatible'].includes(v.type)
       ).length;
@@ -809,12 +1023,32 @@ export class ShadowBridgeEngine {
       coreReady = false;
     }
 
-    const clientList = Array.from(this.clients.values())
-      .filter((c) => c.ip !== '127.0.0.1' && c.ip !== '::1')
-      .sort((a, b) => b.lastSeen - a.lastSeen)
-      .slice(0, 20);
+    const aliases = this.config.deviceAliases || {};
+    const blockedSet = new Set(this.config.blockedIps || []);
+
+    const knownIps = new Set([...this.clients.keys(), ...Object.keys(aliases), ...blockedSet]);
+    const clientList = Array.from(knownIps)
+      .filter((ip) => ip !== '127.0.0.1' && ip !== '::1')
+      .map((ip) => {
+        const rec = this.clients.get(ip) || {
+          ip,
+          activeConnections: 0,
+          totalConnections: 0,
+          bytesUp: 0,
+          bytesDown: 0,
+          lastSeen: 0,
+        };
+        return {
+          ...rec,
+          alias: aliases[ip] || '',
+          blocked: blockedSet.has(ip),
+        };
+      })
+      .sort((a, b) => Number(b.activeConnections > 0) - Number(a.activeConnections > 0) || b.lastSeen - a.lastSeen)
+      .slice(0, 30);
 
     const lanIp = netInfo.primaryIp;
+    const bonjourHost = netInfo.bonjourHost || '';
     const proxyPort = Number(this.config.proxyPort);
     const uiPort = Number(this.config.uiPort);
 
@@ -832,11 +1066,19 @@ export class ShadowBridgeEngine {
       uiPort,
       upstreamPort: this.getUpstreamPort(),
       lanIp,
+      bonjourHost,
       pacUrl: `http://${lanIp}:${uiPort}/proxy.pac`,
+      bonjourPacUrl: bonjourHost ? `http://${bonjourHost}:${uiPort}/proxy.pac` : '',
       panelUrl: `http://${lanIp}:${uiPort}`,
+      bonjourPanelUrl: bonjourHost ? `http://${bonjourHost}:${uiPort}` : '',
       network: netInfo,
       clashVerge: this.clashVergeInfo,
       preventSleep: this.sleepPreventer.active,
+      launchAtLogin: isLaunchAtLoginEnabled(),
+      autoFailover: Boolean(this.config.autoFailover),
+      health: this.health,
+      pinEnabled: Boolean(this.config.pinEnabled),
+      pacDirectDomains: this.config.pacDirectDomains || [],
       hasSubscriptionUrl: Boolean(this.config.subscriptionUrl),
       subscriptionHost: this.config.subscriptionUrl
         ? (() => {
@@ -853,6 +1095,7 @@ export class ShadowBridgeEngine {
   }
 
   async shutdown() {
+    this.stopHealthMonitor();
     this.sleepPreventer.stop();
     await this.stopLanGateway();
     await this.stopStandaloneMihomo();

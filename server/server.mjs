@@ -4,6 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ShadowBridgeEngine } from './engine.mjs';
 import { isPrivateOrLoopback, testProxyConnectivity } from './network.mjs';
+import { buildPacScript } from './pac.mjs';
+import { PinAuthManager } from './security.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,11 +22,12 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -55,40 +58,6 @@ function readJsonBody(req) {
   });
 }
 
-/**
- * 生成供 iPhone「配置代理 → 自动」使用的 PAC 自动代理脚本
- * 局域网私有地址与本地控制台直连，其他流量交给 Mac 端 Mihomo 进行精细规则分流
- */
-function buildPacScript(proxyHost, proxyPort, directMode = false) {
-  if (directMode) {
-    return `function FindProxyForURL(url, host) {\n  return "DIRECT";\n}\n`;
-  }
-  return `// ShadowBridge Auto Proxy (PAC)
-// 局域网地址直连，其余流量交由 MacBook Pro 上的 Mihomo 引擎分流
-function FindProxyForURL(url, host) {
-  var h = host.toLowerCase();
-  if (
-    isPlainHostName(h) ||
-    h === "localhost" ||
-    h === "${proxyHost}" ||
-    shExpMatch(h, "*.local") ||
-    shExpMatch(h, "*.lan") ||
-    shExpMatch(h, "127.*") ||
-    shExpMatch(h, "10.*") ||
-    shExpMatch(h, "192.168.*") ||
-    shExpMatch(h, "169.254.*") ||
-    /^172\\.(1[6-9]|2[0-9]|3[0-1])\\./.test(h)
-  ) {
-    return "DIRECT";
-  }
-  return "PROXY ${proxyHost}:${proxyPort}; DIRECT";
-}
-`;
-}
-
-/**
- * 规范化 Mihomo /proxies 返回结构，按策略组和节点分类整理给前端
- */
 function normalizeProxiesResponse(raw) {
   const all = raw?.proxies || {};
   const groupTypes = new Set(['Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay']);
@@ -120,7 +89,6 @@ function normalizeProxiesResponse(raw) {
     }
   }
 
-  // 将 Proxy / 节点选择 排在最前面，GLOBAL 放后面
   const priority = (g) => {
     if (['Proxy', '节点选择', 'PROXY', 'Select'].includes(g.name)) return 0;
     if (g.name === 'GlobalTV') return 1;
@@ -133,10 +101,41 @@ function normalizeProxiesResponse(raw) {
   return { groups, nodes };
 }
 
+function normalizeConnectionsResponse(raw) {
+  const list = Array.isArray(raw?.connections) ? raw.connections : [];
+  const connections = list
+    .map((c) => {
+      const meta = c.metadata || {};
+      return {
+        id: c.id,
+        host: meta.host || meta.destinationIP || 'unknown',
+        dstIp: meta.destinationIP || '',
+        dstPort: meta.destinationPort || '',
+        network: meta.network || 'tcp',
+        sourceIp: meta.sourceIP || '',
+        rule: c.rule || '',
+        rulePayload: c.rulePayload || '',
+        chains: Array.isArray(c.chains) ? c.chains : [],
+        upload: Number(c.upload) || 0,
+        download: Number(c.download) || 0,
+        start: c.start || '',
+      };
+    })
+    .sort((a, b) => (b.download + b.upload) - (a.download + a.upload))
+    .slice(0, 150);
+
+  return {
+    downloadTotal: Number(raw?.downloadTotal) || 0,
+    uploadTotal: Number(raw?.uploadTotal) || 0,
+    activeCount: list.length,
+    connections,
+  };
+}
+
 async function main() {
   const engine = new ShadowBridgeEngine(PROJECT_ROOT);
+  const pinAuth = new PinAuthManager();
 
-  // 允许通过环境变量覆盖控制台端口
   if (process.env.SHADOWBRIDGE_UI_PORT) {
     engine.saveConfig({ uiPort: Number(process.env.SHADOWBRIDGE_UI_PORT) });
   }
@@ -159,15 +158,23 @@ async function main() {
     const pathname = reqUrl.pathname;
 
     try {
-      // PAC 自动代理脚本（同时支持 GET 和 HEAD，兼容 iOS 系统检测）
+      // PAC 自动代理脚本（同时支持 GET 和 HEAD，兼容 iOS 系统检测，不要求 PIN）
       if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/proxy.pac') {
         const status = await engine.getStatus();
-        // 如果请求通过具体 IP 访问，则优先返回该 Host IP，防止多网卡场景 IP 不一致
         const hostHeader = (req.headers.host || '').split(':')[0];
-        const proxyHost = hostHeader && hostHeader !== 'localhost' && hostHeader !== '127.0.0.1'
-          ? hostHeader
-          : status.lanIp;
-        const pac = buildPacScript(proxyHost, status.proxyPort, !status.sharingEnabled);
+        const useHostHeader =
+          hostHeader &&
+          hostHeader !== 'localhost' &&
+          hostHeader !== '127.0.0.1' &&
+          !hostHeader.toLowerCase().endsWith('.local');
+        const proxyHost = useHostHeader ? hostHeader : status.lanIp;
+        const pac = buildPacScript({
+          proxyHost,
+          proxyPort: status.proxyPort,
+          bonjourHost: status.bonjourHost,
+          directMode: !status.sharingEnabled || engine.isIpBlocked(clientIp),
+          directDomains: status.pacDirectDomains,
+        });
         res.writeHead(200, {
           'Content-Type': 'application/x-ns-proxy-autoconfig; charset=utf-8',
           'Content-Length': Buffer.byteLength(pac),
@@ -181,8 +188,46 @@ async function main() {
         return;
       }
 
-      // API 路由
+      // 鉴权相关免密接口
+      if (req.method === 'GET' && pathname === '/api/auth/status') {
+        const authenticated = pinAuth.isAuthenticated(req, clientIp, engine.config);
+        return sendJson(res, 200, {
+          ok: true,
+          pinEnabled: Boolean(engine.config.pinEnabled),
+          authenticated,
+          isLocal: pinAuth.isLoopback(clientIp),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/login') {
+        const { pin } = await readJsonBody(req);
+        const result = pinAuth.login(pin, clientIp, engine.config);
+        if (!result.ok) {
+          return sendJson(res, 401, result);
+        }
+        const headers = {};
+        if (result.token) {
+          headers['Set-Cookie'] = `sb_session=${encodeURIComponent(result.token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 86400}`;
+        }
+        return sendJson(res, 200, { ok: true, authenticated: true }, headers);
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/logout') {
+        pinAuth.logout(req);
+        return sendJson(
+          res,
+          200,
+          { ok: true },
+          { 'Set-Cookie': 'sb_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0' }
+        );
+      }
+
+      // 其余 /api/* 接口检查 PIN 鉴权
       if (pathname.startsWith('/api/')) {
+        if (!pinAuth.isAuthenticated(req, clientIp, engine.config)) {
+          return sendJson(res, 401, { ok: false, authRequired: true, error: '请输入控制台 PIN 码解锁' });
+        }
+
         if (req.method === 'GET' && pathname === '/api/status') {
           const status = await engine.getStatus();
           return sendJson(res, 200, { ...status, viewerIp: clientIp });
@@ -194,6 +239,21 @@ async function main() {
           return sendJson(res, 200, { ok: true, ...normalized });
         }
 
+        if (req.method === 'GET' && pathname === '/api/connections') {
+          const raw = await engine.getMihomoClient().getConnections();
+          return sendJson(res, 200, { ok: true, ...normalizeConnectionsResponse(raw) });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/connections/close') {
+          const { id } = await readJsonBody(req);
+          if (id) {
+            await engine.getMihomoClient().closeConnection(id);
+          } else {
+            await engine.getMihomoClient().closeAllConnections();
+          }
+          return sendJson(res, 200, { ok: true });
+        }
+
         if (req.method === 'POST' && pathname === '/api/select') {
           const { group, name } = await readJsonBody(req);
           if (!group || !name) {
@@ -202,6 +262,12 @@ async function main() {
           await engine.getMihomoClient().selectProxy(group, name);
           engine.recordSelectedNode(group, name);
           return sendJson(res, 200, { ok: true, group, name });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/auto-select') {
+          const { group } = await readJsonBody(req);
+          const result = await engine.autoSelectFastestNode(group || null, { reason: 'manual' });
+          return sendJson(res, 200, result);
         }
 
         if (req.method === 'POST' && pathname === '/api/mode') {
@@ -233,6 +299,43 @@ async function main() {
           const { preventSleep } = await readJsonBody(req);
           const active = engine.setPreventSleep(Boolean(preventSleep));
           return sendJson(res, 200, { ok: true, preventSleep: active });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/launch-at-login') {
+          const { enabled } = await readJsonBody(req);
+          const active = engine.setLaunchAtLoginEnabled(Boolean(enabled));
+          return sendJson(res, 200, { ok: true, launchAtLogin: active });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/auto-failover') {
+          const { enabled } = await readJsonBody(req);
+          const active = engine.setAutoFailover(Boolean(enabled));
+          return sendJson(res, 200, { ok: true, autoFailover: active });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/pac-rules') {
+          const { directDomains } = await readJsonBody(req);
+          const cleaned = engine.setPacDirectDomains(directDomains);
+          return sendJson(res, 200, { ok: true, pacDirectDomains: cleaned });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/security/pin') {
+          const { enabled, pin } = await readJsonBody(req);
+          const result = engine.setPinProtection({ enabled: Boolean(enabled), pin });
+          pinAuth.clearAllSessions();
+          return sendJson(res, 200, { ok: true, ...result });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/devices/alias') {
+          const { ip, alias } = await readJsonBody(req);
+          const deviceAliases = engine.setDeviceAlias(ip, alias);
+          return sendJson(res, 200, { ok: true, deviceAliases });
+        }
+
+        if (req.method === 'POST' && pathname === '/api/devices/block') {
+          const { ip, blocked } = await readJsonBody(req);
+          const blockedIps = engine.setIpBlocked(ip, Boolean(blocked));
+          return sendJson(res, 200, { ok: true, blockedIps });
         }
 
         if (req.method === 'POST' && pathname === '/api/subscription') {
@@ -383,7 +486,7 @@ async function main() {
 
   const status = await engine.getStatus();
   console.log(`[ShadowBridge] 控制台已启动: http://${status.lanIp}:${status.uiPort} (本机 http://127.0.0.1:${status.uiPort})`);
-  console.log(`[ShadowBridge] iPhone 代理地址: ${status.lanIp}:${status.proxyPort} | PAC: ${status.pacUrl}`);
+  console.log(`[ShadowBridge] iPhone 代理地址: ${status.lanIp}:${status.proxyPort} | 固定 PAC: ${status.bonjourPacUrl || status.pacUrl}`);
   console.log(`[ShadowBridge] 当前引擎模式: ${status.engineMode} | 节点数: ${status.nodeCount}`);
 
   let exiting = false;

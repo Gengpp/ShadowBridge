@@ -12,9 +12,13 @@ struct BridgeStatus: Decodable {
     let proxyPort: Int
     let uiPort: Int
     let lanIp: String
+    let bonjourHost: String?
     let pacUrl: String
+    let bonjourPacUrl: String?
     let panelUrl: String
     let preventSleep: Bool
+    let launchAtLogin: Bool?
+    let autoFailover: Bool?
     let activeGatewayConnections: Int
 }
 
@@ -26,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var latestStatus: BridgeStatus?
     private let uiPort: Int = 17899
     private var didAutoOpenDashboard = false
+    private var isAutoSelecting = false
     private let silentLaunch = CommandLine.arguments.contains("--silent")
 
     private var projectRoot: String {
@@ -33,7 +38,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            FileManager.default.fileExists(atPath: configured + "/server/server.mjs") {
             return configured
         }
-        // 默认取 .app 所在父目录
         return URL(fileURLWithPath: Bundle.main.bundlePath).deletingLastPathComponent().path
     }
 
@@ -90,7 +94,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func ensureBackendRunning() {
-        // 先检查是否已有实例在监听 17899
         guard let url = URL(string: "\(apiBase)/api/status") else { return }
         var req = URLRequest(url: url, timeoutInterval: 1.0)
         req.httpMethod = "GET"
@@ -194,15 +197,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }.resume()
     }
 
-    private func postJSON(path: String, payload: [String: Any]) {
+    private func postJSON(path: String, payload: [String: Any], timeout: TimeInterval = 8.0, completion: (() -> Void)? = nil) {
         guard let url = URL(string: "\(apiBase)\(path)") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 8.0)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 self?.fetchStatus()
+                completion?()
             }
         }.resume()
     }
@@ -229,11 +233,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             menu.addItem(.separator())
 
+            // 一键优选最快节点
+            let autoBest = NSMenuItem(
+                title: isAutoSelecting ? "⏳ 正在测速优选最快节点…" : "⚡ 一键优选最快节点",
+                action: isAutoSelecting ? nil : #selector(autoSelectFastest),
+                keyEquivalent: "f"
+            )
+            autoBest.target = self
+            autoBest.isEnabled = !isAutoSelecting && s.coreReady
+            menu.addItem(autoBest)
+
+            // 代理模式子菜单
+            let modeRoot = NSMenuItem(title: "代理模式（\(modeDisplayName(s.mihomoMode))）", action: nil, keyEquivalent: "")
+            let modeSub = NSMenu()
+            for (code, label) in [("rule", "规则分流（推荐）"), ("global", "全局代理"), ("direct", "全局直连")] {
+                let item = NSMenuItem(title: label, action: #selector(selectMode(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = code
+                item.state = (s.mihomoMode == code) ? .on : .off
+                modeSub.addItem(item)
+            }
+            modeRoot.submenu = modeSub
+            menu.addItem(modeRoot)
+
+            menu.addItem(.separator())
+
+            if let bonjourPac = s.bonjourPacUrl, !bonjourPac.isEmpty {
+                let copyBonjourPac = NSMenuItem(title: "复制固定 PAC（.local 防换 IP）", action: #selector(copyBonjourPacAddr), keyEquivalent: "")
+                copyBonjourPac.target = self
+                menu.addItem(copyBonjourPac)
+            }
+
             let copyProxy = NSMenuItem(title: "复制代理地址：\(s.lanIp):\(s.proxyPort)", action: #selector(copyProxyAddr), keyEquivalent: "")
             copyProxy.target = self
             menu.addItem(copyProxy)
 
-            let copyPac = NSMenuItem(title: "复制 PAC 地址（自动代理）", action: #selector(copyPacAddr), keyEquivalent: "")
+            let copyPac = NSMenuItem(title: "复制数字 IP PAC 地址", action: #selector(copyPacAddr), keyEquivalent: "")
             copyPac.target = self
             menu.addItem(copyPac)
 
@@ -252,10 +287,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             switchEngine.target = self
             menu.addItem(switchEngine)
 
+            let failoverItem = NSMenuItem(title: "自动健康巡检与故障切换", action: #selector(toggleAutoFailover), keyEquivalent: "")
+            failoverItem.target = self
+            failoverItem.state = (s.autoFailover ?? true) ? .on : .off
+            menu.addItem(failoverItem)
+
             let sleepItem = NSMenuItem(title: "防止 Mac 休眠（防 iPhone 断网）", action: #selector(togglePreventSleep), keyEquivalent: "")
             sleepItem.target = self
             sleepItem.state = s.preventSleep ? .on : .off
             menu.addItem(sleepItem)
+
+            let loginItem = NSMenuItem(title: "开机登录自动静默启动", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+            loginItem.target = self
+            loginItem.state = (s.launchAtLogin ?? false) ? .on : .off
+            menu.addItem(loginItem)
         } else {
             let starting = NSMenuItem(title: "正在启动 ShadowBridge 服务…", action: nil, keyEquivalent: "")
             starting.isEnabled = false
@@ -275,6 +320,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
+    private func modeDisplayName(_ mode: String) -> String {
+        switch mode.lowercased() {
+        case "global": return "全局"
+        case "direct": return "直连"
+        default: return "规则"
+        }
+    }
+
+    @objc private func autoSelectFastest() {
+        guard !isAutoSelecting else { return }
+        isAutoSelecting = true
+        rebuildMenu()
+        postJSON(path: "/api/auto-select", payload: [:], timeout: 15.0) { [weak self] in
+            self?.isAutoSelecting = false
+            self?.rebuildMenu()
+        }
+    }
+
+    @objc private func selectMode(_ sender: NSMenuItem) {
+        guard let mode = sender.representedObject as? String else { return }
+        postJSON(path: "/api/mode", payload: ["mode": mode])
+    }
+
     @objc private func copyProxyAddr() {
         guard let s = latestStatus else { return }
         NSPasteboard.general.clearContents()
@@ -285,6 +353,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let s = latestStatus else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(s.pacUrl, forType: .string)
+    }
+
+    @objc private func copyBonjourPacAddr() {
+        guard let s = latestStatus, let url = s.bonjourPacUrl, !url.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url, forType: .string)
     }
 
     @objc private func toggleSharing() {
@@ -298,13 +372,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         postJSON(path: "/api/engine", payload: ["engineMode": next])
     }
 
+    @objc private func toggleAutoFailover() {
+        guard let s = latestStatus else { return }
+        postJSON(path: "/api/auto-failover", payload: ["enabled": !(s.autoFailover ?? true)])
+    }
+
     @objc private func togglePreventSleep() {
         guard let s = latestStatus else { return }
         postJSON(path: "/api/sleep", payload: ["preventSleep": !s.preventSleep])
     }
 
+    @objc private func toggleLaunchAtLogin() {
+        guard let s = latestStatus else { return }
+        postJSON(path: "/api/launch-at-login", payload: ["enabled": !(s.launchAtLogin ?? false)])
+    }
+
     @objc private func openDashboard() {
-        let target = latestStatus?.panelUrl ?? apiBase
+        let target = apiBase
         if let url = URL(string: target) {
             NSWorkspace.shared.open(url)
         }

@@ -1,5 +1,6 @@
 import os from 'node:os';
 import fs from 'node:fs';
+import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import net from 'node:net';
@@ -9,6 +10,8 @@ const execFileAsync = promisify(execFile);
 export const CLASH_VERGE_APP_BIN = '/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo';
 export const CLASH_VERGE_SUPPORT_DIR = `${os.homedir()}/Library/Application Support/io.github.clash-verge-rev.clash-verge-rev`;
 export const CLASH_VERGE_RUNTIME_SOCK = `/var/run/clash-verge-service/users/${process.getuid()}/verge-mihomo.sock`;
+export const LAUNCH_AGENT_LABEL = 'local.shadowbridge.menubar';
+export const LAUNCH_AGENT_PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', `${LAUNCH_AGENT_LABEL}.plist`);
 
 /**
  * 判断客户端 IP 是否来自本机或局域网私有网段（拒绝公网非法访问）
@@ -35,6 +38,22 @@ export function isPrivateOrLoopback(rawIp) {
     return lower === '::1' || lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd');
   }
   return false;
+}
+
+/**
+ * 获取 macOS Bonjour (.local) 固定主机名，便于 iPhone 免受 DHCP IP 变动影响
+ */
+export async function getBonjourHost() {
+  try {
+    const { stdout } = await execFileAsync('scutil', ['--get', 'LocalHostName'], { timeout: 1500 });
+    const clean = stdout.trim();
+    if (clean) return `${clean}.local`;
+  } catch {
+    // ignore
+  }
+  const h = os.hostname().trim();
+  if (!h) return '';
+  return h.endsWith('.local') ? h : `${h}.local`;
 }
 
 /**
@@ -91,7 +110,6 @@ export async function getNetworkInfo() {
 
   const primary = candidates[0] || { interface: primaryIface || 'en0', ip: '127.0.0.1', isPrimary: true };
 
-  // 检查 macOS 应用防火墙状态
   let firewallEnabled = false;
   try {
     const { stdout } = await execFileAsync('/usr/libexec/ApplicationFirewall/socketfilterfw', ['--getglobalstate'], { timeout: 2000 });
@@ -100,7 +118,6 @@ export async function getNetworkInfo() {
     // ignore
   }
 
-  // 检查 Wi-Fi SSID（部分 macOS 版本可能返回脱敏信息，失败时静默忽略）
   let wifiName = '';
   try {
     const { stdout } = await execFileAsync('networksetup', ['-getairportnetwork', primary.interface], { timeout: 2000 });
@@ -110,6 +127,8 @@ export async function getNetworkInfo() {
     // ignore
   }
 
+  const bonjourHost = await getBonjourHost();
+
   return {
     primaryIp: primary.ip,
     primaryInterface: primary.interface,
@@ -117,6 +136,7 @@ export async function getNetworkInfo() {
     firewallEnabled,
     interfaces: candidates,
     hostname: os.hostname(),
+    bonjourHost,
   };
 }
 
@@ -204,6 +224,52 @@ export async function testProxyConnectivity(proxyHost, proxyPort, targetUrl = 'h
       error: err?.stderr?.trim() || err?.message || '连接失败',
     };
   }
+}
+
+/**
+ * 管理 macOS 用户级 LaunchAgent 开机自启（静默启动到顶部菜单栏）
+ */
+export function isLaunchAtLoginEnabled() {
+  return fs.existsSync(LAUNCH_AGENT_PLIST);
+}
+
+export function setLaunchAtLogin(enabled, projectRoot) {
+  const appExec = path.join(projectRoot, 'ShadowBridge.app', 'Contents', 'MacOS', 'ShadowBridge');
+  if (!enabled) {
+    if (fs.existsSync(LAUNCH_AGENT_PLIST)) {
+      fs.unlinkSync(LAUNCH_AGENT_PLIST);
+    }
+    return false;
+  }
+
+  if (!fs.existsSync(appExec)) {
+    throw new Error('未找到 ShadowBridge.app，请先执行 bash ./macos/build-app.sh 编译应用');
+  }
+
+  fs.mkdirSync(path.dirname(LAUNCH_AGENT_PLIST), { recursive: true });
+  const xmlEscape = (s) =>
+    String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LAUNCH_AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${xmlEscape(appExec)}</string>
+    <string>--silent</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+</dict>
+</plist>
+`;
+  fs.writeFileSync(LAUNCH_AGENT_PLIST, plist, 'utf8');
+  return true;
 }
 
 /**

@@ -96,6 +96,10 @@ export class MihomoClient {
     return this.request('DELETE', '/connections', null, 3000);
   }
 
+  closeConnection(id) {
+    return this.request('DELETE', `/connections/${encodeURIComponent(id)}`, null, 3000);
+  }
+
   /**
    * 订阅 Mihomo 实时流量流 (/traffic)
    * 返回 cancel() 函数用于断开流
