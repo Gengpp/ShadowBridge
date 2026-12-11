@@ -1,0 +1,322 @@
+import Cocoa
+import Foundation
+
+struct BridgeStatus: Decodable {
+    let ok: Bool?
+    let engineMode: String
+    let sharingEnabled: Bool
+    let coreReady: Bool
+    let mihomoMode: String
+    let currentNode: String?
+    let nodeCount: Int
+    let proxyPort: Int
+    let uiPort: Int
+    let lanIp: String
+    let pacUrl: String
+    let panelUrl: String
+    let preventSleep: Bool
+    let activeGatewayConnections: Int
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private var serverProcess: Process?
+    private var ownedServer = false
+    private var refreshTimer: Timer?
+    private var latestStatus: BridgeStatus?
+    private let uiPort: Int = 17899
+    private var didAutoOpenDashboard = false
+    private let silentLaunch = CommandLine.arguments.contains("--silent")
+
+    private var projectRoot: String {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "ShadowBridgeProjectRoot") as? String,
+           FileManager.default.fileExists(atPath: configured + "/server/server.mjs") {
+            return configured
+        }
+        // 默认取 .app 所在父目录
+        return URL(fileURLWithPath: Bundle.main.bundlePath).deletingLastPathComponent().path
+    }
+
+    private var apiBase: String {
+        "http://127.0.0.1:\(uiPort)"
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        updateStatusIcon(online: false)
+        rebuildMenu()
+
+        ensureBackendRunning()
+
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
+            self?.fetchStatus()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            self?.fetchStatus(openOnReady: !(self?.silentLaunch ?? false))
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openDashboard()
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        refreshTimer?.invalidate()
+        stopOwnedServer()
+    }
+
+    private func updateStatusIcon(online: Bool) {
+        guard let button = statusItem.button else { return }
+        if let img = NSImage(systemSymbolName: online ? "paperplane.fill" : "paperplane", accessibilityDescription: "ShadowBridge") {
+            img.isTemplate = true
+            button.image = img
+        } else {
+            button.title = online ? "SB●" : "SB"
+        }
+        button.toolTip = online ? "ShadowBridge：iPhone 局域网代理运行中" : "ShadowBridge：代理未开启"
+    }
+
+    private func findNodeExecutable() -> String {
+        let candidates = [
+            "/usr/local/bin/node",
+            "/opt/homebrew/bin/node",
+            "/usr/bin/node"
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        return "/usr/bin/env"
+    }
+
+    private func ensureBackendRunning() {
+        // 先检查是否已有实例在监听 17899
+        guard let url = URL(string: "\(apiBase)/api/status") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 1.0)
+        req.httpMethod = "GET"
+
+        URLSession.shared.dataTask(with: req) { [weak self] _, response, _ in
+            guard let self = self else { return }
+            if let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                DispatchQueue.main.async { self.fetchStatus(openOnReady: !self.silentLaunch) }
+                return
+            }
+            DispatchQueue.main.async {
+                self.launchServerProcess()
+            }
+        }.resume()
+    }
+
+    private func launchServerProcess() {
+        let serverScript = "\(projectRoot)/server/server.mjs"
+        guard FileManager.default.fileExists(atPath: serverScript) else {
+            return
+        }
+
+        let runtimeDir = "\(projectRoot)/runtime"
+        try? FileManager.default.createDirectory(atPath: runtimeDir, withIntermediateDirectories: true)
+        let logPath = "\(runtimeDir)/server.log"
+        if !FileManager.default.fileExists(atPath: logPath) {
+            FileManager.default.createFile(atPath: logPath, contents: nil)
+        }
+
+        let nodeExec = findNodeExecutable()
+        let proc = Process()
+        proc.currentDirectoryPath = projectRoot
+        proc.executableURL = URL(fileURLWithPath: nodeExec)
+        if nodeExec == "/usr/bin/env" {
+            proc.arguments = ["node", serverScript]
+        } else {
+            proc.arguments = [serverScript]
+        }
+
+        var env = ProcessInfo.processInfo.environment
+        let extraPath = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = extraPath + ":" + (env["PATH"] ?? "")
+        proc.environment = env
+
+        if let logHandle = FileHandle(forWritingAtPath: logPath) {
+            logHandle.seekToEndOfFile()
+            proc.standardOutput = logHandle
+            proc.standardError = logHandle
+        }
+
+        proc.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.serverProcess = nil
+                self?.ownedServer = false
+                self?.latestStatus = nil
+                self?.updateStatusIcon(online: false)
+                self?.rebuildMenu()
+            }
+        }
+
+        do {
+            try proc.run()
+            self.serverProcess = proc
+            self.ownedServer = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                self?.fetchStatus(openOnReady: !(self?.silentLaunch ?? false))
+            }
+        } catch {
+            NSLog("Failed to launch ShadowBridge server: \(error)")
+        }
+    }
+
+    private func stopOwnedServer() {
+        guard ownedServer, let proc = serverProcess, proc.isRunning else { return }
+        proc.terminate()
+        let deadline = Date().addingTimeInterval(2.5)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        if proc.isRunning {
+            kill(proc.processIdentifier, SIGKILL)
+        }
+    }
+
+    private func fetchStatus(openOnReady: Bool = false) {
+        guard let url = URL(string: "\(apiBase)/api/status") else { return }
+        let req = URLRequest(url: url, timeoutInterval: 2.0)
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let self = self else { return }
+            let decoded: BridgeStatus? = data.flatMap { try? JSONDecoder().decode(BridgeStatus.self, from: $0) }
+            DispatchQueue.main.async {
+                self.latestStatus = decoded
+                let online = (decoded?.sharingEnabled == true) && (decoded?.coreReady == true)
+                self.updateStatusIcon(online: online)
+                self.rebuildMenu()
+                if openOnReady && decoded != nil && !self.didAutoOpenDashboard {
+                    self.didAutoOpenDashboard = true
+                    self.openDashboard()
+                }
+            }
+        }.resume()
+    }
+
+    private func postJSON(path: String, payload: [String: Any]) {
+        guard let url = URL(string: "\(apiBase)\(path)") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 8.0)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                self?.fetchStatus()
+            }
+        }.resume()
+    }
+
+    private func rebuildMenu() {
+        let menu = NSMenu()
+        if let s = latestStatus {
+            let stateText = s.sharingEnabled
+                ? (s.coreReady ? "● 共享运行中（\(s.nodeCount) 节点）" : "◐ 代理内核启动中…")
+                : "○ iPhone 代理共享已暂停"
+            let header = NSMenuItem(title: stateText, action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+
+            let nodeTitle = "当前节点：\(s.currentNode ?? "未选择") [\(s.mihomoMode.uppercased())]"
+            let nodeItem = NSMenuItem(title: nodeTitle, action: nil, keyEquivalent: "")
+            nodeItem.isEnabled = false
+            menu.addItem(nodeItem)
+
+            let engineLabel = s.engineMode == "standalone" ? "独立订阅引擎" : "桥接 Clash Verge"
+            let engineInfo = NSMenuItem(title: "当前引擎：\(engineLabel)", action: nil, keyEquivalent: "")
+            engineInfo.isEnabled = false
+            menu.addItem(engineInfo)
+
+            menu.addItem(.separator())
+
+            let copyProxy = NSMenuItem(title: "复制代理地址：\(s.lanIp):\(s.proxyPort)", action: #selector(copyProxyAddr), keyEquivalent: "")
+            copyProxy.target = self
+            menu.addItem(copyProxy)
+
+            let copyPac = NSMenuItem(title: "复制 PAC 地址（自动代理）", action: #selector(copyPacAddr), keyEquivalent: "")
+            copyPac.target = self
+            menu.addItem(copyPac)
+
+            menu.addItem(.separator())
+
+            let toggleShare = NSMenuItem(
+                title: s.sharingEnabled ? "暂停 iPhone 代理共享" : "开启 iPhone 代理共享",
+                action: #selector(toggleSharing),
+                keyEquivalent: ""
+            )
+            toggleShare.target = self
+            menu.addItem(toggleShare)
+
+            let switchEngineTitle = s.engineMode == "standalone" ? "切换为：桥接 Clash Verge 模式" : "切换为：独立订阅引擎模式"
+            let switchEngine = NSMenuItem(title: switchEngineTitle, action: #selector(toggleEngineMode), keyEquivalent: "")
+            switchEngine.target = self
+            menu.addItem(switchEngine)
+
+            let sleepItem = NSMenuItem(title: "防止 Mac 休眠（防 iPhone 断网）", action: #selector(togglePreventSleep), keyEquivalent: "")
+            sleepItem.target = self
+            sleepItem.state = s.preventSleep ? .on : .off
+            menu.addItem(sleepItem)
+        } else {
+            let starting = NSMenuItem(title: "正在启动 ShadowBridge 服务…", action: nil, keyEquivalent: "")
+            starting.isEnabled = false
+            menu.addItem(starting)
+        }
+
+        menu.addItem(.separator())
+
+        let openPanel = NSMenuItem(title: "打开控制台 & 扫码页…", action: #selector(openDashboard), keyEquivalent: "o")
+        openPanel.target = self
+        menu.addItem(openPanel)
+
+        let quitItem = NSMenuItem(title: "退出 ShadowBridge", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+    }
+
+    @objc private func copyProxyAddr() {
+        guard let s = latestStatus else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("\(s.lanIp):\(s.proxyPort)", forType: .string)
+    }
+
+    @objc private func copyPacAddr() {
+        guard let s = latestStatus else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(s.pacUrl, forType: .string)
+    }
+
+    @objc private func toggleSharing() {
+        guard let s = latestStatus else { return }
+        postJSON(path: "/api/sharing", payload: ["enabled": !s.sharingEnabled])
+    }
+
+    @objc private func toggleEngineMode() {
+        guard let s = latestStatus else { return }
+        let next = s.engineMode == "standalone" ? "bridge" : "standalone"
+        postJSON(path: "/api/engine", payload: ["engineMode": next])
+    }
+
+    @objc private func togglePreventSleep() {
+        guard let s = latestStatus else { return }
+        postJSON(path: "/api/sleep", payload: ["preventSleep": !s.preventSleep])
+    }
+
+    @objc private func openDashboard() {
+        let target = latestStatus?.panelUrl ?? apiBase
+        if let url = URL(string: target) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func quitApp() {
+        NSApplication.shared.terminate(nil)
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

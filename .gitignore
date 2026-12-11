@@ -1,0 +1,6 @@
+data/
+runtime/
+ShadowBridge.app/
+*.log
+*.sock
+.DS_Store

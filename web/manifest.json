@@ -1,0 +1,17 @@
+{
+  "name": "ShadowBridge 小火箭桥接",
+  "short_name": "ShadowBridge",
+  "description": "Mac 局域网代理共享与 iPhone 节点控制台",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

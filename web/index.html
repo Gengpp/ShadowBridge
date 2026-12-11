@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="ShadowBridge" />
+  <meta name="theme-color" content="#0b1120" />
+  <title>ShadowBridge · Mac 局域网代理与 iPhone 控制台</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-icon" src="/icon.svg" alt="ShadowBridge" />
+        <div>
+          <h1>ShadowBridge</h1>
+          <div class="brand-sub" id="brandSub">MacBook Pro → iPhone 局域网代理中心</div>
+        </div>
+      </div>
+      <div class="status-pill" id="statusPill">
+        <span class="status-dot"></span>
+        <span id="statusText">连接中…</span>
+      </div>
+    </header>
+
+    <div id="errorBanner" class="banner-warn" style="display:none;"></div>
+
+    <!-- 主状态与快捷控制卡片 -->
+    <section class="card hero-card">
+      <div class="hero-top">
+        <div style="min-width:0;flex:1;">
+          <div class="hero-node-label" id="heroGroupLabel">当前节点</div>
+          <div class="hero-node-name" id="heroNodeName">加载中…</div>
+        </div>
+        <label class="ios-switch" title="开启或关闭对 iPhone 的局域网代理共享">
+          <input type="checkbox" id="sharingToggle" />
+          <span class="ios-slider"></span>
+        </label>
+      </div>
+
+      <div class="controls-grid">
+        <div class="seg-group" id="modeSegment" aria-label="代理模式">
+          <button class="seg-btn" data-mode="rule">规则分流</button>
+          <button class="seg-btn" data-mode="global">全局代理</button>
+          <button class="seg-btn" data-mode="direct">全局直连</button>
+        </div>
+        <div class="seg-group" id="engineSegment" aria-label="引擎模式">
+          <button class="seg-btn" data-engine="standalone">独立订阅引擎</button>
+          <button class="seg-btn" data-engine="bridge">桥接 Clash Verge</button>
+        </div>
+      </div>
+
+      <div class="hero-meta">
+        <span class="metric">代理地址 <strong id="metaProxyAddr">—</strong></span>
+        <span class="metric">上行 <strong id="speedUp">0 B/s</strong></span>
+        <span class="metric">下行 <strong id="speedDown">0 B/s</strong></span>
+        <span class="metric">已连设备 <strong id="metaClients">0</strong></span>
+      </div>
+    </section>
+
+    <!-- 桌面端导航栏 -->
+    <nav class="desktop-tabs" aria-label="主导航">
+      <button class="tab-btn active" data-tab="nodes">节点切换</button>
+      <button class="tab-btn" data-tab="connect">iPhone 接入向导</button>
+      <button class="tab-btn" data-tab="settings">订阅与设置</button>
+    </nav>
+
+    <!-- Tab 1: 节点切换 -->
+    <main id="tab-nodes" class="tab-panel active">
+      <section class="card">
+        <div class="card-title">
+          <span>策略组与节点</span>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-sm" id="btnSortDelay">按延迟排序</button>
+            <button class="btn btn-primary btn-sm" id="btnTestGroup">一键测速</button>
+          </div>
+        </div>
+
+        <div class="group-pills" id="groupPills"></div>
+
+        <div class="toolbar">
+          <input class="input" id="nodeSearch" type="search" placeholder="搜索节点名称（如 香港 / 新加坡 / 日本 / 美国 / GPT）" />
+        </div>
+
+        <div class="region-pills" id="regionPills" style="margin-bottom:12px;">
+          <button class="pill active" data-region="all">全部</button>
+          <button class="pill" data-region="hk">香港</button>
+          <button class="pill" data-region="sg">新加坡</button>
+          <button class="pill" data-region="jp">日本</button>
+          <button class="pill" data-region="us">美国</button>
+          <button class="pill" data-region="tw">台湾</button>
+          <button class="pill" data-region="kr">韩国</button>
+        </div>
+
+        <div class="node-grid" id="nodeGrid"></div>
+      </section>
+    </main>
+
+    <!-- Tab 2: iPhone 接入向导 -->
+    <main id="tab-connect" class="tab-panel">
+      <section class="card">
+        <div class="card-title">
+          <span>iPhone Wi-Fi 代理参数（同一 Wi-Fi 下可用）</span>
+          <button class="btn btn-sm" id="btnRefreshNet">刷新 IP</button>
+        </div>
+
+        <div class="connect-grid">
+          <div>
+            <div class="kv-row">
+              <div>
+                <div class="kv-label">服务器（MacBook Pro 局域网 IP）</div>
+                <div class="kv-value" id="connIp">—</div>
+              </div>
+              <button class="btn btn-sm" data-copy="connIp">复制</button>
+            </div>
+            <div class="kv-row">
+              <div>
+                <div class="kv-label">端口（HTTP / HTTPS / SOCKS5 混合端口）</div>
+                <div class="kv-value" id="connPort">—</div>
+              </div>
+              <button class="btn btn-sm" data-copy="connPort">复制</button>
+            </div>
+            <div class="kv-row">
+              <div>
+                <div class="kv-label">PAC 自动代理地址（推荐：局域网自动直连）</div>
+                <div class="kv-value" id="connPac">—</div>
+              </div>
+              <button class="btn btn-sm" data-copy="connPac">复制</button>
+            </div>
+            <div class="kv-row">
+              <div>
+                <div class="kv-label">iPhone 手机遥控控制台（Safari 打开后可“添加到主屏幕”）</div>
+                <div class="kv-value" id="connPanel">—</div>
+              </div>
+              <button class="btn btn-sm" data-copy="connPanel">复制</button>
+            </div>
+          </div>
+
+          <div class="qr-card">
+            <div class="seg-group" id="qrModeSeg" style="width:100%;margin-bottom:10px;">
+              <button class="seg-btn active" data-qr="panel">手机控制台</button>
+              <button class="seg-btn" data-qr="pac">PAC 地址</button>
+            </div>
+            <div class="qr-box" id="qrContainer"></div>
+            <div style="font-size:12px;color:var(--text-muted);" id="qrCaption">iPhone 相机扫码直达手机端控制台</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><span>iPhone 30 秒配置步骤（任选一种）</span></div>
+        <ol class="steps-list">
+          <li>确保 <strong>iPhone 与这台 MacBook Pro 连接同一个 Wi-Fi</strong>。</li>
+          <li>打开 iPhone <strong>设置 → 无线局域网（Wi-Fi）→ 点击当前 Wi-Fi 右侧的 ⓘ</strong>，滑动到最底部点击 <strong>配置代理</strong>。</li>
+          <li>
+            <strong>方式一（推荐 · 自动 PAC）</strong>：选择 <strong>自动</strong>，粘贴上面的 PAC 地址（例如 <code id="guidePacSample"></code>），点击右上角 <strong>存储</strong>。局域网设备与控制台会自动直连，外网流量由 Mac 端智能分流。
+          </li>
+          <li>
+            <strong>方式二（手动代理）</strong>：选择 <strong>手动</strong>，服务器填 <code id="guideIpSample"></code>，端口填 <code id="guidePortSample"></code>，认证保持关闭，点击 <strong>存储</strong>。
+          </li>
+          <li>用 iPhone Safari 扫描上方「手机控制台」二维码，点击底部 <strong>分享 → 添加到主屏幕</strong>，即可像小火箭一样随时在手机上测速和切换节点。</li>
+        </ol>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <span>代理链路外网连通性自检</span>
+          <button class="btn btn-primary btn-sm" id="btnConnectivity">立即检测</button>
+        </div>
+        <div style="font-size:12.5px;color:var(--text-muted);" id="connTestHint">
+          测试通过 Mac 局域网代理端口访问 Google / GitHub / YouTube / Apple 的连通性与耗时。
+        </div>
+        <div class="conn-results" id="connResults"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><span>已接入的局域网设备</span></div>
+        <div id="clientList" style="font-size:12.5px;color:var(--text-muted);">暂无 iPhone 接入记录（配置完代理并打开网页后会自动出现在这里）</div>
+      </section>
+    </main>
+
+    <!-- Tab 3: 订阅与设置 -->
+    <main id="tab-settings" class="tab-panel">
+      <section class="card">
+        <div class="card-title">
+          <span>订阅管理（独立引擎模式专用）</span>
+          <span style="font-size:12px;color:var(--text-muted);" id="subUpdatedAt">未更新</span>
+        </div>
+
+        <div id="subQuotaBox" style="display:none;margin-bottom:12px;">
+          <div style="display:flex;justify-content:space-between;font-size:12.5px;">
+            <span id="subQuotaText">流量统计</span>
+            <span id="subExpireText" style="color:var(--text-muted);"></span>
+          </div>
+          <div class="progress-bar"><div class="progress-fill" id="subQuotaBar" style="width:0%;"></div></div>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <input class="input" id="subUrlInput" type="password" placeholder="输入新的 Clash 订阅地址（留空则使用已保存的地址）" style="flex:1;min-width:220px;" />
+          <button class="btn btn-sm" id="btnToggleSubEye">显示</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-primary" id="btnUpdateSub">拉取 / 更新订阅</button>
+          <button class="btn" id="btnImportCv">从 Clash Verge 本地缓存导入</button>
+        </div>
+        <div style="font-size:12px;color:var(--text-muted);margin-top:8px;" id="subHostNote">
+          订阅链接仅保存在本机私有文件 data/config.json（权限 600），不会上传到任何第三方。
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title"><span>Mac 代理与系统设置</span></div>
+
+        <div class="setting-row">
+          <div>
+            <strong>防止 Mac 休眠（推荐）</strong>
+            <div class="setting-desc">开启后使用系统 caffeinate 阻止 Mac 闲置休眠，避免 iPhone 使用中途断网</div>
+          </div>
+          <label class="ios-switch sm">
+            <input type="checkbox" id="sleepToggle" />
+            <span class="ios-slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <strong>局域网代理端口</strong>
+            <div class="setting-desc">默认 17890（支持 HTTP / HTTPS / SOCKS5 混合协议，修改后需同步更新 iPhone 端口）</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input class="input" id="portInput" type="number" min="1025" max="64000" style="width:105px;" />
+            <button class="btn btn-sm" id="btnSavePort">保存</button>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <strong>环境诊断</strong>
+            <div class="setting-desc" id="diagInfo">检测中…</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">
+          <span>运行日志</span>
+          <button class="btn btn-sm" id="btnRefreshLogs">刷新日志</button>
+        </div>
+        <div class="log-box" id="logBox">加载中…</div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 手机端底部 Tab 栏（仿 Shadowrocket） -->
+  <nav class="mobile-nav" aria-label="移动端导航">
+    <button class="tab-btn active" data-tab="nodes">节点</button>
+    <button class="tab-btn" data-tab="connect">iPhone 接入</button>
+    <button class="tab-btn" data-tab="settings">设置</button>
+  </nav>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="/qrcode.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
