@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ShadowBridge" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">#080d1a</item>
+        <item name="android:statusBarColor">#080d1a</item>
+        <item name="android:navigationBarColor">#080d1a</item>
+    </style>
+</resources>

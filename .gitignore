@@ -5,6 +5,10 @@ dist/
 ShadowBridge.app/
 windows/bin/
 windows/obj/
+android/.gradle/
+android/app/build/
+android/app/libs/
+android/app/src/main/jniLibs/
 *.log
 *.sock
 *.dmg

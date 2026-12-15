@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>ShadowBridge</title>
+  <style>
+    :root {
+      --bg: #080d1a;
+      --card: rgba(20, 29, 48, 0.92);
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --green: #22c55e;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      padding: 16px 14px 80px;
+      background: radial-gradient(circle at 15% 0%, #172554 0%, #080d1a 50%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Roboto", sans-serif;
+      font-size: 14px;
+    }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+    .title { font-size: 20px; font-weight: 700; }
+    .pill { font-size: 12px; padding: 4px 10px; border-radius: 999px; background: var(--card); border: 1px solid var(--border); }
+    .pill.on { color: #4ade80; border-color: rgba(34, 197, 94, 0.45); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 15px;
+      margin-bottom: 12px;
+    }
+    .hero-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .switch { position: relative; width: 54px; height: 30px; flex-shrink: 0; }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .slider {
+      position: absolute; inset: 0; border-radius: 999px;
+      background: rgba(148, 163, 184, 0.3); transition: .2s;
+    }
+    .slider::after {
+      content: ""; position: absolute; left: 3px; top: 3px;
+      width: 24px; height: 24px; border-radius: 50%; background: #fff; transition: .2s;
+    }
+    input:checked + .slider { background: #22c55e; }
+    input:checked + .slider::after { transform: translateX(24px); }
+    .seg { display: flex; gap: 6px; background: rgba(15, 23, 42, 0.7); padding: 4px; border-radius: 11px; margin-top: 12px; }
+    .seg button {
+      flex: 1; border: none; background: transparent; color: var(--muted);
+      padding: 8px; border-radius: 8px; font-weight: 600; font-size: 13px;
+    }
+    .seg button.active { background: var(--accent); color: #fff; }
+    .input {
+      width: 100%; padding: 10px 12px; border-radius: 10px;
+      background: rgba(15, 23, 42, 0.8); border: 1px solid var(--border); color: var(--text);
+      font-size: 13.5px; margin-bottom: 8px;
+    }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .btn {
+      border: 1px solid var(--border); background: rgba(30, 41, 59, 0.9);
+      color: var(--text); padding: 8px 12px; border-radius: 10px; font-weight: 600; font-size: 13px;
+    }
+    .btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
+    .group-scroll { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 8px; }
+    .gpill {
+      flex-shrink: 0; padding: 6px 12px; border-radius: 999px; font-size: 12.5px;
+      background: rgba(15, 23, 42, 0.7); border: 1px solid var(--border); color: var(--muted);
+    }
+    .gpill.active { background: rgba(59, 130, 246, 0.25); color: #93c5fd; border-color: rgba(96, 165, 250, 0.5); }
+    .node {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 11px 12px; border-radius: 11px; margin-bottom: 7px;
+      background: rgba(15, 23, 42, 0.65); border: 1px solid var(--border);
+    }
+    .node.sel { border-color: #60a5fa; background: rgba(37, 99, 235, 0.22); }
+    .delay { font-size: 12px; padding: 3px 8px; border-radius: 7px; background: rgba(148, 163, 184, 0.14); color: var(--muted); }
+    .delay.fast { background: rgba(34, 197, 94, 0.18); color: #4ade80; }
+    .delay.mid { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    .delay.slow { background: rgba(239, 68, 68, 0.18); color: #f87171; }
+    .toast {
+      position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
+      background: rgba(15, 23, 42, 0.96); border: 1px solid rgba(96, 165, 250, 0.5);
+      color: #fff; padding: 8px 14px; border-radius: 999px; font-size: 12.5px;
+      display: none; z-index: 99; max-width: 90%; text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">ShadowBridge</div>
+    <div class="pill" id="statusPill">未连接</div>
+  </div>
+
+  <div class="card">
+    <div class="hero-row">
+      <div style="min-width:0;flex:1;">
+        <div style="font-size:12px;color:var(--muted);" id="heroGroup">当前节点</div>
+        <div style="font-size:17px;font-weight:700;word-break:break-word;" id="heroNode">未启动</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="vpnToggle" />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="seg" id="modeSeg">
+      <button data-mode="rule" class="active">规则分流</button>
+      <button data-mode="global">全局代理</button>
+      <button data-mode="direct">全局直连</button>
+    </div>
+
+    <div class="btn-row" style="margin-top:12px;">
+      <button class="btn primary" id="btnAutoBest">⚡ 优选最快节点</button>
+      <button class="btn" id="btnTestConn">测试 Google 连通</button>
+    </div>
+    <div id="errBox" style="color:#f87171;font-size:12px;margin-top:8px;display:none;"></div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+      <strong>订阅配置</strong>
+      <span style="font-size:11.5px;color:var(--muted);" id="subMeta">未配置</span>
+    </div>
+    <input class="input" id="subInput" type="url" placeholder="粘贴 Clash 订阅地址 (https://...)" />
+    <button class="btn primary" id="btnUpdateSub" style="width:100%;">拉取 / 更新订阅</button>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <strong>节点列表</strong>
+      <button class="btn" id="btnTestGroup">批量测速</button>
+    </div>
+    <div class="group-scroll" id="groupScroll"></div>
+    <input class="input" id="searchInput" type="search" placeholder="搜索节点（香港 / 新加坡 / 日本 / 美国）" />
+    <div id="nodeList"><div style="color:var(--muted);font-size:13px;">开启上方 VPN 开关后显示节点</div></div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const state = { status: null, groups: [], nodes: {}, activeGroup: '' };
+    const $ = (id) => document.getElementById(id);
+
+    window.onToast = (msg) => {
+      const el = $('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      clearTimeout(window._t);
+      window._t = setTimeout(() => { el.style.display = 'none'; }, 2800);
+    };
+
+    window.onStatusUpdate = (jsonStr) => {
+      const s = JSON.parse(jsonStr);
+      state.status = s;
+      $('vpnToggle').checked = !!s.running;
+      $('statusPill').textContent = s.running ? 'VPN 运行中' : '未连接';
+      $('statusPill').className = 'pill ' + (s.running ? 'on' : '');
+      $('heroGroup').textContent = s.selectedGroup ? ('策略组：' + s.selectedGroup) : '当前节点';
+      $('heroNode').textContent = s.selectedNode || (s.running ? '已连接' : '未启动');
+      $('subMeta').textContent = s.hasSub ? ('已缓存 ' + (s.subUpdatedAt || '')) : '未拉取';
+      if (s.subUrl && !$('subInput').value) $('subInput').value = s.subUrl;
+      const err = $('errBox');
+      if (s.lastError) { err.textContent = s.lastError; err.style.display = 'block'; }
+      else { err.style.display = 'none'; }
+      document.querySelectorAll('#modeSeg button').forEach((b) => b.classList.toggle('active', b.dataset.mode === s.mode));
+    };
+
+    window.onProxiesUpdate = (jsonStr) => {
+      const data = JSON.parse(jsonStr);
+      state.groups = data.groups || [];
+      state.nodes = data.nodes || {};
+      if (!state.activeGroup && state.groups.length) state.activeGroup = state.groups[0].name;
+      renderGroups();
+      renderNodes();
+    };
+
+    window.onGroupDelays = (jsonStr) => {
+      const data = JSON.parse(jsonStr);
+      const delays = data.delays || {};
+      Object.keys(delays).forEach((name) => {
+        if (state.nodes[name]) state.nodes[name].delay = delays[name] > 0 ? delays[name] : -1;
+      });
+      renderNodes();
+    };
+
+    function renderGroups() {
+      $('groupScroll').innerHTML = state.groups.map((g) =>
+        `<button class="gpill ${g.name === state.activeGroup ? 'active' : ''}" onclick="pickGroup('${g.name.replace(/'/g, "\\'")}')">${g.name} (${g.all.length})</button>`
+      ).join('');
+    }
+
+    window.pickGroup = (g) => { state.activeGroup = g; renderGroups(); renderNodes(); };
+    window.pickNode = (name) => { AndroidBridge.selectProxy(state.activeGroup, name); };
+
+    function renderNodes() {
+      const grp = state.groups.find((g) => g.name === state.activeGroup);
+      if (!grp) {
+        $('nodeList').innerHTML = '<div style="color:var(--muted);font-size:13px;">开启 VPN 后显示全部节点</div>';
+        return;
+      }
+      const q = $('searchInput').value.trim().toLowerCase();
+      const items = (grp.all || []).filter((n) => !q || n.toLowerCase().includes(q));
+      $('nodeList').innerHTML = items.map((name) => {
+        const meta = state.nodes[name] || {};
+        const sel = grp.now === name;
+        let cls = '', txt = '—';
+        if (meta.delay > 0) {
+          txt = meta.delay + 'ms';
+          cls = meta.delay < 220 ? 'fast' : (meta.delay < 550 ? 'mid' : 'slow');
+        } else if (meta.delay === -1) {
+          txt = '超时'; cls = 'slow';
+        }
+        return `<div class="node ${sel ? 'sel' : ''}" onclick="pickNode('${name.replace(/'/g, "\\'")}')">
+          <div style="min-width:0;flex:1;padding-right:8px;">
+            <div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${sel ? '● ' : ''}${name}</div>
+            <div style="font-size:11px;color:var(--muted);">${meta.type || ''}</div>
+          </div>
+          <span class="delay ${cls}">${txt}</span>
+        </div>`;
+      }).join('');
+    }
+
+    $('vpnToggle').addEventListener('change', (e) => {
+      AndroidBridge.toggleVpn(e.target.checked);
+      setTimeout(() => {
+        window.onStatusUpdate(AndroidBridge.getStatus());
+        AndroidBridge.fetchProxies();
+      }, 1500);
+    });
+    document.querySelectorAll('#modeSeg button').forEach((b) => {
+      b.addEventListener('click', () => AndroidBridge.setMode(b.dataset.mode));
+    });
+    $('btnUpdateSub').addEventListener('click', () => AndroidBridge.updateSubscription($('subInput').value));
+    $('btnTestGroup').addEventListener('click', () => {
+      if (state.activeGroup) AndroidBridge.testGroupDelay(state.activeGroup);
+    });
+    $('btnAutoBest').addEventListener('click', () => AndroidBridge.autoSelectBest(state.activeGroup || ''));
+    $('btnTestConn').addEventListener('click', () => AndroidBridge.testConnectivity());
+    $('searchInput').addEventListener('input', renderNodes);
+
+    function refreshAll() {
+      if (!window.AndroidBridge) return;
+      window.onStatusUpdate(AndroidBridge.getStatus());
+      AndroidBridge.fetchProxies();
+    }
+    refreshAll();
+    setInterval(refreshAll, 4000);
+  </script>
+</body>
+</html>
