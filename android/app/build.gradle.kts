@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "com.shadowbridge.android"
-        minSdk = 24
+        minSdk = 29
         targetSdk = 34
         versionCode = 1
         versionName = "3.0.0"
@@ -53,6 +53,5 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("androidx.webkit:webkit:1.11.0")
     implementation(files("libs/hev-socks5-tunnel.aar"))
 }

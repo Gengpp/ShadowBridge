@@ -93,7 +93,11 @@ class ShadowVpnService : VpnService() {
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setContentIntent(openPending)
             .addAction(
-                Notification.Action.Builder(null, "断开", stopPending).build()
+                Notification.Action.Builder(
+                    null as android.graphics.drawable.Icon?,
+                    "断开",
+                    stopPending
+                ).build()
             )
             .setOngoing(true)
             .build()
