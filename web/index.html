@@ -55,7 +55,27 @@
         </div>
         <div class="hero-actions">
           <button class="btn btn-primary btn-sm" id="btnAutoSelect" title="批量 HTTPS 测速并自动切换到最快可用节点">⚡ 优选最快</button>
-          <label class="ios-switch" title="开启或关闭对 iPhone 的局域网代理共享">
+        </div>
+      </div>
+
+      <div class="dual-switches">
+        <div class="switch-tile" id="macProxyTile">
+          <div>
+            <div class="switch-tile-title">Mac 本机系统代理</div>
+            <div class="switch-tile-sub" id="macProxySub">让本机 Chrome / Safari 直接访问外网</div>
+          </div>
+          <label class="ios-switch sm" title="开启后接管 macOS 系统代理，关闭 Clash Verge 也能用">
+            <input type="checkbox" id="macProxyToggle" />
+            <span class="ios-slider"></span>
+          </label>
+        </div>
+
+        <div class="switch-tile" id="sharingTile">
+          <div>
+            <div class="switch-tile-title">iPhone 局域网共享</div>
+            <div class="switch-tile-sub" id="sharingSub">开放局域网代理端口给同 Wi-Fi 设备</div>
+          </div>
+          <label class="ios-switch sm" title="开启或关闭对 iPhone 的局域网代理共享">
             <input type="checkbox" id="sharingToggle" />
             <span class="ios-slider"></span>
           </label>

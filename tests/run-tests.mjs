@@ -5,7 +5,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
-import { isPrivateOrLoopback } from '../server/network.mjs';
+import { getMacSystemProxyState, getTargetNetworkServices, isPrivateOrLoopback } from '../server/network.mjs';
 import { isBannerNode, parseSubscriptionUserInfo, patchSubscriptionYaml } from '../server/engine.mjs';
 import { buildPacScript, sanitizeDomainList } from '../server/pac.mjs';
 import { hashPin, PinAuthManager, verifyPinHash } from '../server/security.mjs';
@@ -155,4 +155,13 @@ test('QR Code SVG 生成器可编码 IP 与 Bonjour .local PAC 链接', () => {
     assert.ok(svg.startsWith('<svg ') && svg.includes('</svg>'));
     assert.ok(svg.includes('<path d="M'));
   }
+});
+
+test('getTargetNetworkServices 与 getMacSystemProxyState 返回有效结构', async () => {
+  const services = await getTargetNetworkServices();
+  assert.ok(Array.isArray(services) && services.length >= 1);
+  const proxyState = await getMacSystemProxyState([17990, 17890]);
+  assert.equal(typeof proxyState.enabled, 'boolean');
+  assert.equal(typeof proxyState.ownedByShadowBridge, 'boolean');
+  assert.equal(typeof proxyState.ownerLabel, 'string');
 });

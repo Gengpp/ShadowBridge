@@ -283,6 +283,12 @@ async function main() {
           return sendJson(res, 200, status);
         }
 
+        if (req.method === 'POST' && pathname === '/api/system-proxy') {
+          const { enabled } = await readJsonBody(req);
+          const status = await engine.setMacSystemProxyEnabled(Boolean(enabled));
+          return sendJson(res, 200, status);
+        }
+
         if (req.method === 'POST' && pathname === '/api/engine') {
           const { engineMode } = await readJsonBody(req);
           const status = await engine.setEngineMode(engineMode);

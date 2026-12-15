@@ -4,11 +4,13 @@ import net from 'node:net';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
+  applyMacSystemProxy,
   CLASH_VERGE_APP_BIN,
   CLASH_VERGE_RUNTIME_SOCK,
   CLASH_VERGE_SUPPORT_DIR,
   checkTcpPort,
   detectClashVerge,
+  getMacSystemProxyState,
   getNetworkInfo,
   isLaunchAtLoginEnabled,
   isPrivateOrLoopback,
@@ -154,6 +156,7 @@ export class ShadowBridgeEngine {
     // 健康巡检与自动故障切换状态
     this.healthTimer = null;
     this.healthBusy = false;
+    this.managedSystemProxyPort = null;
     this.health = {
       lastCheckAt: null,
       healthy: null,
@@ -168,6 +171,7 @@ export class ShadowBridgeEngine {
     const defaults = {
       engineMode: 'standalone', // 'standalone' | 'bridge'
       sharingEnabled: true,
+      macSystemProxyEnabled: false,
       proxyPort: 17890,
       uiPort: 17899,
       subscriptionUrl: '',
@@ -580,7 +584,7 @@ export class ShadowBridgeEngine {
   }
 
   async runHealthCheck() {
-    if (this.healthBusy || !this.config.autoFailover || !this.relayServer) return;
+    if (this.healthBusy || !this.config.autoFailover || (!this.relayServer && !this.config.macSystemProxyEnabled)) return;
     this.healthBusy = true;
     try {
       const client = this.getMihomoClient();
@@ -896,6 +900,51 @@ export class ShadowBridgeEngine {
     return active;
   }
 
+  getManagedProxyPorts() {
+    const ports = [this.standaloneInternalPort, Number(this.config.proxyPort)];
+    if (this.managedSystemProxyPort) ports.push(this.managedSystemProxyPort);
+    return ports;
+  }
+
+  /**
+   * 开启或关闭 Mac 本机系统代理（指向当前活跃上游代理端口；仅在自身接管时清理，避免误伤 Clash Verge）
+   */
+  async setMacSystemProxyEnabled(enabled, { persist = true } = {}) {
+    const want = Boolean(enabled);
+    if (persist) {
+      this.saveConfig({ macSystemProxyEnabled: want });
+    }
+
+    if (want) {
+      const targetPort = this.getUpstreamPort();
+      const portReady = await checkTcpPort('127.0.0.1', targetPort, 800);
+      if (!portReady) {
+        throw new Error(`代理端口 127.0.0.1:${targetPort} 尚未就绪，请先确认内核已启动`);
+      }
+      const services = await applyMacSystemProxy({ enabled: true, host: '127.0.0.1', port: targetPort });
+      this.managedSystemProxyPort = targetPort;
+      this.pushLog(`已开启 Mac 本机系统代理：127.0.0.1:${targetPort} (${services.join(', ')})`);
+    } else {
+      const current = await getMacSystemProxyState(this.getManagedProxyPorts());
+      if (current.ownedByShadowBridge) {
+        const services = await applyMacSystemProxy({ enabled: false });
+        this.pushLog(`已关闭 Mac 本机系统代理 (${services.join(', ')})`);
+      }
+      this.managedSystemProxyPort = null;
+    }
+
+    return this.getStatus();
+  }
+
+  async syncMacSystemProxyIfEnabled() {
+    if (!this.config.macSystemProxyEnabled) return;
+    try {
+      await this.setMacSystemProxyEnabled(true, { persist: false });
+    } catch (err) {
+      this.pushLog(`同步 Mac 本机系统代理失败：${err.message}`);
+    }
+  }
+
   async start() {
     this.clashVergeInfo = await detectClashVerge();
     this.sleepPreventer.setEnabled(Boolean(this.config.preventSleep));
@@ -918,6 +967,10 @@ export class ShadowBridgeEngine {
 
     if (this.config.sharingEnabled) {
       await this.startLanGateway();
+    }
+
+    if (this.config.macSystemProxyEnabled) {
+      await this.syncMacSystemProxyIfEnabled();
     }
 
     this.startHealthMonitor();
@@ -962,6 +1015,7 @@ export class ShadowBridgeEngine {
     }
     this.activeSockets.clear();
     this.socketsByIp.clear();
+    await this.syncMacSystemProxyIfEnabled();
     return this.getStatus();
   }
 
@@ -982,6 +1036,7 @@ export class ShadowBridgeEngine {
     if (wasSharing) {
       await this.startLanGateway();
     }
+    await this.syncMacSystemProxyIfEnabled();
     return this.getStatus();
   }
 
@@ -1051,11 +1106,14 @@ export class ShadowBridgeEngine {
     const bonjourHost = netInfo.bonjourHost || '';
     const proxyPort = Number(this.config.proxyPort);
     const uiPort = Number(this.config.uiPort);
+    const macSystemProxy = await getMacSystemProxyState(this.getManagedProxyPorts());
 
     return {
       ok: true,
       engineMode: this.config.engineMode,
       sharingEnabled: Boolean(this.relayServer),
+      macSystemProxyEnabled: Boolean(this.config.macSystemProxyEnabled),
+      macSystemProxy,
       coreReady,
       coreVersion,
       mihomoMode,
@@ -1097,6 +1155,14 @@ export class ShadowBridgeEngine {
   async shutdown() {
     this.stopHealthMonitor();
     this.sleepPreventer.stop();
+    try {
+      const current = await getMacSystemProxyState(this.getManagedProxyPorts());
+      if (current.ownedByShadowBridge) {
+        await applyMacSystemProxy({ enabled: false });
+      }
+    } catch {
+      // ignore
+    }
     await this.stopLanGateway();
     await this.stopStandaloneMihomo();
   }

@@ -1,10 +1,18 @@
 import Cocoa
 import Foundation
 
+struct MacSystemProxyInfo: Decodable {
+    let enabled: Bool
+    let ownedByShadowBridge: Bool
+    let ownerLabel: String
+}
+
 struct BridgeStatus: Decodable {
     let ok: Bool?
     let engineMode: String
     let sharingEnabled: Bool
+    let macSystemProxyEnabled: Bool?
+    let macSystemProxy: MacSystemProxyInfo?
     let coreReady: Bool
     let mihomoMode: String
     let currentNode: String?
@@ -186,7 +194,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let decoded: BridgeStatus? = data.flatMap { try? JSONDecoder().decode(BridgeStatus.self, from: $0) }
             DispatchQueue.main.async {
                 self.latestStatus = decoded
-                let online = (decoded?.sharingEnabled == true) && (decoded?.coreReady == true)
+                let macOn = decoded?.macSystemProxy?.ownedByShadowBridge == true
+                let online = ((decoded?.sharingEnabled == true) || macOn) && (decoded?.coreReady == true)
                 self.updateStatusIcon(online: online)
                 self.rebuildMenu()
                 if openOnReady && decoded != nil && !self.didAutoOpenDashboard {
@@ -274,6 +283,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             menu.addItem(.separator())
 
+            let macOwned = s.macSystemProxy?.ownedByShadowBridge == true
+            let macProxyItem = NSMenuItem(
+                title: "Mac 本机系统代理（\(s.macSystemProxy?.ownerLabel ?? "未开启")）",
+                action: #selector(toggleMacSystemProxy),
+                keyEquivalent: ""
+            )
+            macProxyItem.target = self
+            macProxyItem.state = macOwned ? .on : .off
+            menu.addItem(macProxyItem)
+
             let toggleShare = NSMenuItem(
                 title: s.sharingEnabled ? "暂停 iPhone 代理共享" : "开启 iPhone 代理共享",
                 action: #selector(toggleSharing),
@@ -359,6 +378,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let s = latestStatus, let url = s.bonjourPacUrl, !url.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url, forType: .string)
+    }
+
+    @objc private func toggleMacSystemProxy() {
+        guard let s = latestStatus else { return }
+        let currentlyOwned = s.macSystemProxy?.ownedByShadowBridge == true
+        postJSON(path: "/api/system-proxy", payload: ["enabled": !currentlyOwned])
     }
 
     @objc private func toggleSharing() {

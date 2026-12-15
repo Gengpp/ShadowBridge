@@ -135,11 +135,13 @@
     const s = state.status;
     if (!s) return;
 
+    const macOwned = Boolean(s.macSystemProxy?.ownedByShadowBridge);
+    const anyActive = (s.sharingEnabled || macOwned) && s.coreReady;
     const pill = $('statusPill');
-    pill.className = 'status-pill ' + (s.sharingEnabled && s.coreReady ? 'online' : 'warn');
-    $('statusText').textContent = s.sharingEnabled
-      ? (s.coreReady ? `共享中 · ${s.nodeCount} 节点` : '内核未就绪')
-      : '共享已暂停';
+    pill.className = 'status-pill ' + (anyActive ? 'online' : 'warn');
+    $('statusText').textContent = anyActive
+      ? `${macOwned && s.sharingEnabled ? 'Mac + iPhone 运行中' : macOwned ? 'Mac 代理中' : 'iPhone 共享中'} · ${s.nodeCount} 节点`
+      : (s.coreReady ? '代理均已暂停' : '内核未就绪');
 
     const banner = $('errorBanner');
     if (s.lastError) {
@@ -156,6 +158,17 @@
     }
 
     $('sharingToggle').checked = Boolean(s.sharingEnabled);
+    $('sharingTile').classList.toggle('active', Boolean(s.sharingEnabled));
+    $('sharingSub').textContent = s.sharingEnabled
+      ? `局域网代理监听中：${s.lanIp}:${s.proxyPort}`
+      : '已暂停（iPhone 无法通过局域网连接）';
+
+    $('macProxyToggle').checked = Boolean(macOwned);
+    $('macProxyTile').classList.toggle('active', macOwned);
+    $('macProxySub').textContent = s.macSystemProxy?.ownerLabel
+      ? `系统代理：${s.macSystemProxy.ownerLabel}`
+      : '未开启（开启后可关闭 Clash Verge 单独使用）';
+
     $('sleepToggle').checked = Boolean(s.preventSleep);
     $('failoverToggle').checked = Boolean(s.autoFailover);
     $('launchAtLoginToggle').checked = Boolean(s.launchAtLogin);
@@ -553,6 +566,19 @@
       } finally {
         btn.disabled = false;
         btn.textContent = '⚡ 优选最快';
+      }
+    });
+
+    // Mac System Proxy toggle
+    $('macProxyToggle').addEventListener('change', async (e) => {
+      const enabled = e.target.checked;
+      try {
+        state.status = await api('/api/system-proxy', 'POST', { enabled });
+        renderStatus();
+        showToast(enabled ? '已开启 Mac 本机系统代理（浏览器可直接访问外网）' : '已关闭 Mac 本机系统代理');
+      } catch (err) {
+        e.target.checked = !enabled;
+        showToast(err.message);
       }
     });
 

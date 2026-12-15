@@ -2,8 +2,10 @@
 
 无需 Apple 付费开发者账号、无需在 iPhone 安装任何代理客户端，直接利用你的 MacBook Pro 为同一 Wi-Fi 下的 iPhone 提供完整的分流代理与「仿 Shadowrocket」手机端控制面板（PWA）。
 
-## v2.0 核心特性
+## v2.1 核心特性
 
+- **Mac 本机系统代理 + iPhone 局域网共享双开关**：
+  - 支持一键接管 **macOS 系统代理（HTTP / HTTPS / SOCKS5）**，**关闭 Clash Verge 也能同时让 Mac 本机浏览器（Chrome / Safari 等）与 iPhone 一起访问外网**；退出 ShadowBridge 时自动还原系统代理，避免断网，且不误伤 Clash Verge 接管的端口。
 - **双引擎一键热切换（iPhone 无需改端口）**：
   - **独立订阅引擎（Standalone）**：独立运行本机 `verge-mihomo` 内核并绑定物理网卡避开 TUN 冲突，**即使关闭 Clash Verge 也能独立工作**，且 iPhone 与 Mac 节点互不干扰。
   - **桥接 Clash Verge（Bridge）**：直接复用运行中的 Clash Verge（无需修改其 `allow-lan: false` 配置）。

@@ -13,6 +13,140 @@ export const CLASH_VERGE_RUNTIME_SOCK = `/var/run/clash-verge-service/users/${pr
 export const LAUNCH_AGENT_LABEL = 'local.shadowbridge.menubar';
 export const LAUNCH_AGENT_PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', `${LAUNCH_AGENT_LABEL}.plist`);
 
+const SYSTEM_PROXY_BYPASS_DOMAINS = [
+  '127.0.0.1',
+  'localhost',
+  '192.168.0.0/16',
+  '10.0.0.0/8',
+  '172.16.0.0/12',
+  '*.local',
+  '*.crashlytics.com',
+  '<local>',
+];
+
+/**
+ * 解析 scutil --proxy 获取当前 macOS 系统代理实时状态
+ */
+export async function getMacSystemProxyState(managedPorts = []) {
+  const managedSet = new Set((managedPorts || []).map((p) => Number(p)).filter(Boolean));
+  const state = {
+    httpEnabled: false,
+    httpHost: '',
+    httpPort: 0,
+    httpsEnabled: false,
+    httpsHost: '',
+    httpsPort: 0,
+    socksEnabled: false,
+    socksHost: '',
+    socksPort: 0,
+    enabled: false,
+    activeHost: '',
+    activePort: 0,
+    ownedByShadowBridge: false,
+    ownerLabel: '未开启',
+  };
+
+  try {
+    const { stdout } = await execFileAsync('scutil', ['--proxy'], { timeout: 2000 });
+    const getVal = (key) => {
+      const m = stdout.match(new RegExp(`^\\s*${key}\\s*:\\s*(.+)$`, 'm'));
+      return m ? m[1].trim() : '';
+    };
+    state.httpEnabled = getVal('HTTPEnable') === '1';
+    state.httpHost = getVal('HTTPProxy');
+    state.httpPort = Number(getVal('HTTPPort')) || 0;
+    state.httpsEnabled = getVal('HTTPSEnable') === '1';
+    state.httpsHost = getVal('HTTPSProxy');
+    state.httpsPort = Number(getVal('HTTPSPort')) || 0;
+    state.socksEnabled = getVal('SOCKSEnable') === '1';
+    state.socksHost = getVal('SOCKSProxy');
+    state.socksPort = Number(getVal('SOCKSPort')) || 0;
+
+    if (state.httpEnabled || state.httpsEnabled || state.socksEnabled) {
+      state.enabled = true;
+      state.activeHost = state.httpHost || state.httpsHost || state.socksHost;
+      state.activePort = state.httpPort || state.httpsPort || state.socksPort;
+      const isLoopback = state.activeHost === '127.0.0.1' || state.activeHost === 'localhost';
+      state.ownedByShadowBridge = isLoopback && managedSet.has(state.activePort);
+      if (state.ownedByShadowBridge) {
+        state.ownerLabel = `ShadowBridge 已接管 (:${state.activePort})`;
+      } else if (isLoopback && state.activePort === 7897) {
+        state.ownerLabel = 'Clash Verge 接管中 (:7897)';
+      } else {
+        state.ownerLabel = `其他代理 (${state.activeHost}:${state.activePort})`;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return state;
+}
+
+/**
+ * 获取当前活跃的 macOS 网络服务名称（如 Wi-Fi、USB Ethernet 等）
+ */
+export async function getTargetNetworkServices() {
+  const services = [];
+  try {
+    const { stdout } = await execFileAsync('networksetup', ['-listnetworkserviceorder'], { timeout: 2500 });
+    const blocks = stdout.split(/\n\s*\n/);
+    const activeIfaces = new Set();
+    const ifaces = os.networkInterfaces();
+    for (const [name, addrs] of Object.entries(ifaces)) {
+      if (!addrs) continue;
+      if (addrs.some((a) => a.family === 'IPv4' && !a.internal && !a.address.startsWith('169.254.'))) {
+        activeIfaces.add(name);
+      }
+    }
+
+    const fallback = [];
+    for (const block of blocks) {
+      const nameMatch = block.match(/^\(\d+\)\s+(.+)$/m);
+      const devMatch = block.match(/Device:\s*([^,\)]+)/);
+      if (!nameMatch) continue;
+      const serviceName = nameMatch[1].trim();
+      if (serviceName.startsWith('*')) continue; // 已禁用服务
+      const dev = devMatch ? devMatch[1].trim() : '';
+      if (dev && activeIfaces.has(dev)) {
+        services.push(serviceName);
+      } else if (/^wi-fi$/i.test(serviceName) || /ethernet|lan/i.test(serviceName)) {
+        fallback.push(serviceName);
+      }
+    }
+
+    if (services.length > 0) return services;
+    if (fallback.length > 0) return fallback;
+  } catch {
+    // ignore
+  }
+  return ['Wi-Fi'];
+}
+
+/**
+ * 设置或关闭 macOS 系统代理（HTTP / HTTPS / SOCKS5 + 本地绕过列表）
+ */
+export async function applyMacSystemProxy({ enabled, host = '127.0.0.1', port = 17990 }) {
+  const services = await getTargetNetworkServices();
+  for (const svc of services) {
+    if (enabled) {
+      const p = String(port);
+      await execFileAsync('networksetup', ['-setwebproxy', svc, host, p], { timeout: 4000 });
+      await execFileAsync('networksetup', ['-setsecurewebproxy', svc, host, p], { timeout: 4000 });
+      await execFileAsync('networksetup', ['-setsocksfirewallproxy', svc, host, p], { timeout: 4000 });
+      await execFileAsync('networksetup', ['-setwebproxystate', svc, 'on'], { timeout: 4000 });
+      await execFileAsync('networksetup', ['-setsecurewebproxystate', svc, 'on'], { timeout: 4000 });
+      await execFileAsync('networksetup', ['-setsocksfirewallproxystate', svc, 'on'], { timeout: 4000 });
+      await execFileAsync('networksetup', ['-setproxybypassdomains', svc, ...SYSTEM_PROXY_BYPASS_DOMAINS], { timeout: 4000 });
+    } else {
+      await execFileAsync('networksetup', ['-setwebproxystate', svc, 'off'], { timeout: 4000 });
+      await execFileAsync('networksetup', ['-setsecurewebproxystate', svc, 'off'], { timeout: 4000 });
+      await execFileAsync('networksetup', ['-setsocksfirewallproxystate', svc, 'off'], { timeout: 4000 });
+    }
+  }
+  return services;
+}
+
 /**
  * 判断客户端 IP 是否来自本机或局域网私有网段（拒绝公网非法访问）
  */
