@@ -19,6 +19,7 @@ import {
   isPrivateOrLoopback,
   setLaunchAtLogin,
   SleepPreventer,
+  testProxyConnectivity,
 } from './network.mjs';
 import { MihomoClient } from './mihomo-client.mjs';
 import { sanitizeDomainList } from './pac.mjs';
@@ -546,8 +547,55 @@ export class ShadowBridgeEngine {
       throw new Error('测速完成，但未发现可用的 HTTPS 代理节点，请检查网络或更新订阅');
     }
 
-    const [bestName, bestDelay] = candidates[0];
-    await client.selectProxy(groupName, bestName);
+    // 真实请求验证：延迟测速通过不代表真实流量可用（机场节点可能测速通但实际拨号失败），
+    // 因此按延迟从低到高逐个切换，并通过本机代理端口发起真实 HTTPS 请求，首个成功者胜出。
+    const MAX_VERIFY = 4;
+    const VERIFY_TIMEOUT_MS = 3500;
+    const verifyUrl = 'https://www.gstatic.com/generate_204';
+    const upstreamPort = this.getUpstreamPort();
+    const tried = [];
+    let bestName = null;
+    let bestDelay = null;
+    let realLatency = null;
+
+    for (const [name, delay] of candidates.slice(0, MAX_VERIFY)) {
+      await client.selectProxy(groupName, name);
+      try {
+        await client.closeAllConnections();
+      } catch {
+        // ignore
+      }
+      await new Promise((r) => setTimeout(r, 250));
+      const probe = await testProxyConnectivity('127.0.0.1', upstreamPort, verifyUrl, VERIFY_TIMEOUT_MS);
+      tried.push({ name, delayMs: delay, realOk: probe.ok, realMs: probe.latencyMs });
+      if (probe.ok) {
+        bestName = name;
+        bestDelay = delay;
+        realLatency = probe.latencyMs;
+        break;
+      }
+      this.pushLog(`节点真实请求验证失败，跳过：${name}（测速 ${delay}ms，但真实 HTTPS 不通）`);
+    }
+
+    if (!bestName) {
+      if (reason === 'manual') {
+        // 手动优选全部验证失败：还原原节点，不让用户落在未验证的节点上
+        if (previousNode) {
+          try {
+            await client.selectProxy(groupName, previousNode);
+          } catch {
+            // ignore
+          }
+        }
+        throw new Error(
+          `已测速的前 ${tried.length} 个低延迟节点真实请求均失败，已保持原节点；可能是机场节点或本机网络暂时异常，请稍后重试`
+        );
+      }
+      // 自动故障切换 / 初始化：原节点本身不可用，退而选择延迟最低者，等待下一轮巡检继续纠正
+      [bestName, bestDelay] = candidates[0];
+      await client.selectProxy(groupName, bestName);
+      this.pushLog(`所有候选真实验证均失败，暂选延迟最低节点：${bestName}，将在下一轮巡检重试`);
+    }
     this.recordSelectedNode(groupName, bestName);
 
     if (reason === 'failover') {
@@ -575,6 +623,9 @@ export class ShadowBridgeEngine {
       previousNode,
       selectedNode: bestName,
       delayMs: bestDelay,
+      realVerified: realLatency !== null,
+      realLatencyMs: realLatency,
+      verifyAttempts: tried,
       testedCount: candidates.length,
       topCandidates: candidates.slice(0, 5).map(([name, delayMs]) => ({ name, delayMs })),
     };

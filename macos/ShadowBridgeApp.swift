@@ -500,7 +500,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUI
         guard !isAutoSelecting else { return }
         isAutoSelecting = true
         rebuildMenu()
-        postJSON(path: "/api/auto-select", payload: [:], timeout: 15.0) { [weak self] in
+        postJSON(path: "/api/auto-select", payload: [:], timeout: 40.0) { [weak self] in
             self?.isAutoSelecting = false
             self?.rebuildMenu()
         }

@@ -560,7 +560,10 @@
         const res = await api('/api/auto-select', 'POST', { group: state.activeGroup || null });
         await refreshStatus();
         await refreshProxies();
-        showToast(`已切换至最快节点：${res.selectedNode} (${res.delayMs}ms)`);
+        const skipped = (res.verifyAttempts || []).filter((a) => !a.realOk).length;
+        showToast(
+          `已切换至：${res.selectedNode}（测速 ${res.delayMs}ms，真实请求 ${res.realLatencyMs ?? '—'}ms 验证通过${skipped ? `，已跳过 ${skipped} 个假通节点` : ''}）`
+        );
       } catch (err) {
         showToast(err.message);
       } finally {
