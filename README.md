@@ -1,8 +1,17 @@
-# ShadowBridge · MacBook Pro → iPhone 局域网代理桥接工具
+# ShadowBridge · 轻量跨平台代理客户端（Mac / Windows / iPhone / Android）
 
-无需 Apple 付费开发者账号、无需在 iPhone 安装任何代理客户端，直接利用你的 MacBook Pro 为同一 Wi-Fi 下的 iPhone 提供完整的分流代理与「仿 Shadowrocket」手机端控制面板（PWA）。
+类似 Clash Verge 的极致轻量跨平台代理客户端：所有桌面壳均复用系统原生 WebView（**不打包 Electron / Chromium**，壳体 `< 1 MB`），内置独立 `mihomo` 内核，支持本机系统代理与局域网共享。
 
-## v2.1 核心特性
+## v3.0 多平台支持现状
+
+| 平台 | 形态与体积 | 核心能力 |
+| :--- | :--- | :--- |
+| **macOS** | 原生 Swift AppKit + 系统 `WKWebView` 独立窗口（壳体 `~160 KB`）+ 内置 `mihomo` | 独立窗口、顶部菜单栏、系统代理接管、局域网共享、防休眠、开机自启 |
+| **Windows** | 原生 C# WinForms + 系统 WebView2 独立窗口（壳体 `< 1 MB`）+ 内置 `mihomo.exe` | 独立窗口、系统托盘、注册表系统代理接管、局域网共享、开机自启（GitHub Actions 自动产出 `.zip`） |
+| **iPhone (iOS)** | ① 零付费账号：局域网代理 + 主屏幕仿小火箭 PWA<br>② 付费开发者账号：`ios/` 原生 SwiftUI + `NEPacketTunnelProvider` 独立工程骨架 | 同一 Wi-Fi 下零安装即用；开通 Apple Developer Program 后可直接编译独立真机隧道 App |
+| **Android** | Phase 2 规划：原生 Kotlin `VpnService` 独立 `.apk`（GitHub Actions 自动出包） | 无需付费账号，独立全局分流代理 |
+
+## 核心特性
 
 - **Mac 本机系统代理 + iPhone 局域网共享双开关**：
   - 支持一键接管 **macOS 系统代理（HTTP / HTTPS / SOCKS5）**，**关闭 Clash Verge 也能同时让 Mac 本机浏览器（Chrome / Safari 等）与 iPhone 一起访问外网**；退出 ShadowBridge 时自动还原系统代理，避免断网，且不误伤 Clash Verge 接管的端口。
@@ -62,7 +71,10 @@ ShadowBridge/
 │   ├── pac.mjs            # PAC 自动代理脚本生成器与域名规则校验
 │   └── security.mjs       # 加盐 scrypt PIN 码鉴权与防爆破锁定
 ├── web/                   # 响应式控制台 + iPhone 仿小火箭 PWA（含离线 QR SVG）
-├── macos/                 # 原生 Swift AppKit 菜单栏应用源码与打包脚本
+├── macos/                 # macOS 原生 Swift WKWebView 桌面端源码与独立 .app/.dmg 打包脚本
+├── windows/               # Windows 原生 C# WebView2 轻量桌面壳与批处理脚本
+├── ios/                   # iOS 原生 SwiftUI + NEPacketTunnelProvider 独立客户端工程骨架
+├── .github/workflows/     # GitHub Actions 跨平台自动测试与 macOS/Windows 自动出包
 ├── tests/                 # 零依赖 Node 单元测试套件
 ├── start.sh / stop.sh     # 一键启停脚本
 └── 使用手册.md            # Mac 端 & iPhone 端完整使用手册

@@ -1,6 +1,11 @@
 data/
 runtime/
+cores/
+dist/
 ShadowBridge.app/
+windows/bin/
+windows/obj/
 *.log
 *.sock
+*.dmg
 .DS_Store

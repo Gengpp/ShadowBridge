@@ -1,17 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import net from 'node:net';
+import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   applyMacSystemProxy,
-  CLASH_VERGE_APP_BIN,
   CLASH_VERGE_RUNTIME_SOCK,
   CLASH_VERGE_SUPPORT_DIR,
   checkTcpPort,
   detectClashVerge,
+  findMihomoBinary,
   getMacSystemProxyState,
   getNetworkInfo,
+  IS_MAC,
+  IS_WIN,
   isLaunchAtLoginEnabled,
   isPrivateOrLoopback,
   setLaunchAtLogin,
@@ -148,6 +151,7 @@ export class ShadowBridgeEngine {
 
     // 独立 Mihomo 子进程
     this.mihomoProc = null;
+    this.mihomoCtlSecret = crypto.randomBytes(16).toString('hex');
     this.mihomoLogs = [];
     this.lastError = null;
     this.clashVergeInfo = null;
@@ -216,14 +220,25 @@ export class ShadowBridgeEngine {
     return Number(this.config.proxyPort) + 100;
   }
 
+  get standaloneCtlPort() {
+    return Number(this.config.proxyPort) + 200;
+  }
+
   getActiveSocketPath() {
     if (this.config.engineMode === 'standalone') {
-      return this.standaloneSockPath;
+      return IS_WIN ? null : this.standaloneSockPath;
     }
     return CLASH_VERGE_RUNTIME_SOCK;
   }
 
   getMihomoClient() {
+    if (this.config.engineMode === 'standalone' && IS_WIN) {
+      return new MihomoClient({
+        host: '127.0.0.1',
+        port: this.standaloneCtlPort,
+        secret: this.mihomoCtlSecret,
+      });
+    }
     return new MihomoClient(this.getActiveSocketPath());
   }
 
@@ -322,7 +337,7 @@ export class ShadowBridgeEngine {
       args.push(subUrl);
 
       try {
-        const { stdout } = await execFileAsync('curl', args, { timeout: 25000 });
+        const { stdout } = await execFileAsync(IS_WIN ? 'curl.exe' : 'curl', args, { timeout: 25000 });
         const statusCode = Number(stdout.trim());
         const headersText = fs.existsSync(headerFile) ? fs.readFileSync(headerFile, 'utf8') : '';
         const bodyText = fs.existsSync(bodyFile) ? fs.readFileSync(bodyFile, 'utf8') : '';
@@ -390,8 +405,9 @@ export class ShadowBridgeEngine {
   async startStandaloneMihomo() {
     await this.stopStandaloneMihomo();
 
-    if (!fs.existsSync(CLASH_VERGE_APP_BIN)) {
-      throw new Error(`未找到 mihomo 内核程序：${CLASH_VERGE_APP_BIN}`);
+    const mihomoBin = findMihomoBinary(this.projectRoot);
+    if (!mihomoBin) {
+      throw new Error('未找到内置 mihomo 内核（请确认 cores/mihomo 或 App 内置内核存在）');
     }
 
     this.linkGeoDatabases();
@@ -415,31 +431,33 @@ export class ShadowBridgeEngine {
     const patched = patchSubscriptionYaml(rawYaml, {
       internalPort: this.standaloneInternalPort,
       mode: this.config.preferredMode || 'rule',
-      interfaceName: netInfo.primaryInterface,
+      interfaceName: IS_MAC ? netInfo.primaryInterface : '',
     });
     fs.writeFileSync(this.patchedCfgPath, patched, { mode: 0o600 });
 
     try {
-      await execFileAsync(CLASH_VERGE_APP_BIN, ['-t', '-d', this.mihomoDir, '-f', this.patchedCfgPath], { timeout: 10000 });
+      await execFileAsync(mihomoBin, ['-t', '-d', this.mihomoDir, '-f', this.patchedCfgPath], { timeout: 10000 });
     } catch (err) {
       const detail = err?.stdout || err?.stderr || err?.message;
       throw new Error(`Mihomo 配置校验未通过：${String(detail).trim()}`);
     }
 
-    try {
-      if (fs.existsSync(this.standaloneSockPath)) {
-        fs.unlinkSync(this.standaloneSockPath);
+    const mihomoArgs = ['-d', this.mihomoDir, '-f', this.patchedCfgPath];
+    if (IS_WIN) {
+      mihomoArgs.push('-ext-ctl', `127.0.0.1:${this.standaloneCtlPort}`, '-secret', this.mihomoCtlSecret);
+    } else {
+      try {
+        if (fs.existsSync(this.standaloneSockPath)) {
+          fs.unlinkSync(this.standaloneSockPath);
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
+      mihomoArgs.push('-ext-ctl-unix', this.standaloneSockPath);
     }
 
-    this.pushLog(`启动独立 Mihomo 内核（端口 127.0.0.1:${this.standaloneInternalPort}，出口网卡 ${netInfo.primaryInterface}）`);
-    const child = spawn(
-      CLASH_VERGE_APP_BIN,
-      ['-d', this.mihomoDir, '-f', this.patchedCfgPath, '-ext-ctl-unix', this.standaloneSockPath],
-      { stdio: ['ignore', 'pipe', 'pipe'] }
-    );
+    this.pushLog(`启动独立 Mihomo 内核（端口 127.0.0.1:${this.standaloneInternalPort}${IS_MAC ? `，出口网卡 ${netInfo.primaryInterface}` : ''}）`);
+    const child = spawn(mihomoBin, mihomoArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
     this.mihomoProc = child;
 
     const handleOutput = (chunk) => {
@@ -459,12 +477,12 @@ export class ShadowBridgeEngine {
     });
 
     const deadline = Date.now() + 8000;
-    const client = new MihomoClient(this.standaloneSockPath);
+    const client = this.getMihomoClient();
     while (Date.now() < deadline) {
       if (!this.mihomoProc) {
         throw new Error('独立 Mihomo 内核意外退出，请查看日志');
       }
-      if (fs.existsSync(this.standaloneSockPath)) {
+      if (IS_WIN || fs.existsSync(this.standaloneSockPath)) {
         try {
           await client.getVersion();
           const portReady = await checkTcpPort('127.0.0.1', this.standaloneInternalPort, 300);

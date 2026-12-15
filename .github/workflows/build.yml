@@ -1,0 +1,92 @@
+name: Build ShadowBridge Multi-Platform
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run unit tests
+        run: node --test tests/run-tests.mjs
+
+  build-macos:
+    name: Build macOS Lightweight App (.dmg)
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download official mihomo darwin core
+        shell: bash
+        run: |
+          mkdir -p cores
+          ARCH=$(uname -m)
+          if [ "$ARCH" = "arm64" ]; then
+            PATTERN="mihomo-darwin-arm64-v"
+          else
+            PATTERN="mihomo-darwin-amd64-v"
+          fi
+          URL=$(curl -sSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest \
+            | python3 -c "import sys,json; assets=json.load(sys.stdin).get('assets',[]); print(next((a['browser_download_url'] for a in assets if '${PATTERN}' in a['name'] and a['name'].endswith('.gz') and 'compatible' not in a['name']), ''))")
+          echo "Downloading $URL"
+          curl -sSL "$URL" -o cores/mihomo.gz
+          gunzip -f cores/mihomo.gz
+          chmod +x cores/mihomo
+      - name: Build standalone ShadowBridge.app & DMG
+        run: bash macos/build-app.sh --dmg
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShadowBridge-macOS
+          path: dist/*.dmg
+
+  build-windows:
+    name: Build Windows Lightweight App (.zip)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Download official mihomo windows-amd64 core
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path cores | Out-Null
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest"
+          $asset = $rel.assets | Where-Object { $_.name -like "mihomo-windows-amd64-v*.zip" -and $_.name -notlike "*compatible*" -and $_.name -notlike "*go120*" } | Select-Object -First 1
+          Write-Host "Downloading $($asset.browser_download_url)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "cores/mihomo.zip"
+          Expand-Archive -Path "cores/mihomo.zip" -DestinationPath "cores/extracted" -Force
+          $exe = Get-ChildItem -Path "cores/extracted" -Filter "*.exe" -Recurse | Select-Object -First 1
+          Move-Item -Path $exe.FullName -Destination "cores/mihomo.exe" -Force
+          Remove-Item -Recurse -Force "cores/extracted", "cores/mihomo.zip"
+      - name: Build lightweight C# WebView2 shell (<1MB)
+        shell: pwsh
+        run: |
+          dotnet publish windows/ShadowBridgeWin.csproj -c Release -o dist/win-shell
+      - name: Assemble portable Windows package
+        shell: pwsh
+        run: |
+          $pkg = "dist/ShadowBridge-Windows-x64"
+          New-Item -ItemType Directory -Force -Path $pkg, "$pkg/cores", "$pkg/windows" | Out-Null
+          Copy-Item -Path "dist/win-shell/*" -Destination $pkg -Recurse -Force
+          Copy-Item -Path "server" -Destination "$pkg/server" -Recurse -Force
+          Copy-Item -Path "web" -Destination "$pkg/web" -Recurse -Force
+          Copy-Item -Path "cores/mihomo.exe" -Destination "$pkg/cores/mihomo.exe" -Force
+          Copy-Item -Path "windows/start.bat", "windows/stop.bat" -Destination "$pkg/windows/" -Force
+          Copy-Item -Path "README.md", "使用手册.md" -Destination $pkg -Force
+          Compress-Archive -Path "$pkg/*" -DestinationPath "dist/ShadowBridge-Windows-x64.zip" -Force
+      - name: Upload Windows ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShadowBridge-Windows-x64
+          path: dist/ShadowBridge-Windows-x64.zip

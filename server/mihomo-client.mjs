@@ -1,11 +1,42 @@
 import http from 'node:http';
 
 /**
- * Mihomo / Clash Meta Unix Socket REST API 客户端
+ * Mihomo / Clash Meta REST API 客户端
+ * 同时支持 Unix Socket（macOS）与 HTTP + Bearer Secret（Windows / 跨平台）
  */
 export class MihomoClient {
-  constructor(socketPath) {
-    this.socketPath = socketPath;
+  constructor(target) {
+    if (typeof target === 'string') {
+      this.socketPath = target;
+      this.host = null;
+      this.port = null;
+      this.secret = '';
+    } else {
+      this.socketPath = target?.socketPath || null;
+      this.host = target?.host || '127.0.0.1';
+      this.port = target?.port ? Number(target.port) : null;
+      this.secret = target?.secret || '';
+    }
+  }
+
+  buildConnectionOptions(method, apiPath, headers = {}, timeoutMs = 8000) {
+    const reqHeaders = { ...headers };
+    if (this.secret) {
+      reqHeaders.Authorization = `Bearer ${this.secret}`;
+    }
+    const opts = {
+      path: apiPath,
+      method,
+      headers: reqHeaders,
+      timeout: timeoutMs,
+    };
+    if (this.socketPath) {
+      opts.socketPath = this.socketPath;
+    } else {
+      opts.host = this.host || '127.0.0.1';
+      opts.port = this.port;
+    }
+    return opts;
   }
 
   request(method, apiPath, body = null, timeoutMs = 8000) {
@@ -17,32 +48,23 @@ export class MihomoClient {
         headers['Content-Length'] = Buffer.byteLength(payload);
       }
 
-      const req = http.request(
-        {
-          socketPath: this.socketPath,
-          path: apiPath,
-          method,
-          headers,
-          timeout: timeoutMs,
-        },
-        (res) => {
-          const chunks = [];
-          res.on('data', (chunk) => chunks.push(chunk));
-          res.on('end', () => {
-            const text = Buffer.concat(chunks).toString('utf8');
-            if (res.statusCode >= 200 && res.statusCode < 300) {
-              if (!text) return resolve({});
-              try {
-                resolve(JSON.parse(text));
-              } catch {
-                resolve({ raw: text });
-              }
-            } else {
-              reject(new Error(`Mihomo API ${res.statusCode}: ${text || 'request failed'}`));
+      const req = http.request(this.buildConnectionOptions(method, apiPath, headers, timeoutMs), (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            if (!text) return resolve({});
+            try {
+              resolve(JSON.parse(text));
+            } catch {
+              resolve({ raw: text });
             }
-          });
-        }
-      );
+          } else {
+            reject(new Error(`Mihomo API ${res.statusCode}: ${text || 'request failed'}`));
+          }
+        });
+      });
 
       req.on('timeout', () => {
         req.destroy(new Error('Mihomo API 请求超时'));
@@ -100,39 +122,28 @@ export class MihomoClient {
     return this.request('DELETE', `/connections/${encodeURIComponent(id)}`, null, 3000);
   }
 
-  /**
-   * 订阅 Mihomo 实时流量流 (/traffic)
-   * 返回 cancel() 函数用于断开流
-   */
   subscribeTraffic(onSample, onError) {
     let buffer = '';
-    const req = http.request(
-      {
-        socketPath: this.socketPath,
-        path: '/traffic',
-        method: 'GET',
-      },
-      (res) => {
-        res.setEncoding('utf8');
-        res.on('data', (chunk) => {
-          buffer += chunk;
-          let idx;
-          while ((idx = buffer.indexOf('\n')) !== -1) {
-            const line = buffer.slice(0, idx).trim();
-            buffer = buffer.slice(idx + 1);
-            if (!line) continue;
-            try {
-              onSample(JSON.parse(line));
-            } catch {
-              // ignore malformed line
-            }
+    const req = http.request(this.buildConnectionOptions('GET', '/traffic', {}, 0), (res) => {
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        buffer += chunk;
+        let idx;
+        while ((idx = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, idx).trim();
+          buffer = buffer.slice(idx + 1);
+          if (!line) continue;
+          try {
+            onSample(JSON.parse(line));
+          } catch {
+            // ignore malformed line
           }
-        });
-        res.on('end', () => {
-          if (onError) onError(new Error('traffic stream ended'));
-        });
-      }
-    );
+        }
+      });
+      res.on('end', () => {
+        if (onError) onError(new Error('traffic stream ended'));
+      });
+    });
     req.on('error', (err) => {
       if (onError) onError(err);
     });

@@ -1,5 +1,6 @@
 import Cocoa
 import Foundation
+import WebKit
 
 struct MacSystemProxyInfo: Decodable {
     let enabled: Bool
@@ -30,14 +31,16 @@ struct BridgeStatus: Decodable {
     let activeGatewayConnections: Int
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate {
     private var statusItem: NSStatusItem!
+    private var mainWindow: NSWindow?
+    private var webView: WKWebView?
     private var serverProcess: Process?
     private var ownedServer = false
     private var refreshTimer: Timer?
     private var latestStatus: BridgeStatus?
     private let uiPort: Int = 17899
-    private var didAutoOpenDashboard = false
+    private var didAutoOpenWindow = false
     private var isAutoSelecting = false
     private let silentLaunch = CommandLine.arguments.contains("--silent")
 
@@ -45,6 +48,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let configured = Bundle.main.object(forInfoDictionaryKey: "ShadowBridgeProjectRoot") as? String,
            FileManager.default.fileExists(atPath: configured + "/server/server.mjs") {
             return configured
+        }
+        let bundledServer = Bundle.main.resourcePath.map { "\($0)/app/server/server.mjs" } ?? ""
+        if FileManager.default.fileExists(atPath: bundledServer), let res = Bundle.main.resourcePath {
+            return "\(res)/app"
         }
         return URL(fileURLWithPath: Bundle.main.bundlePath).deletingLastPathComponent().path
     }
@@ -54,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusIcon(online: false)
         rebuildMenu()
@@ -63,13 +71,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
             self?.fetchStatus()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.fetchStatus(openOnReady: !(self?.silentLaunch ?? false))
         }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        openDashboard()
+        showMainWindow()
         return true
     }
 
@@ -77,6 +85,139 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshTimer?.invalidate()
         stopOwnedServer()
     }
+
+    // MARK: - Native Main Menu (确保 Cmd+C / Cmd+V / Cmd+R / Cmd+W 在 WKWebView 中正常生效)
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "显示 ShadowBridge 主窗口", action: #selector(showMainWindow), keyEquivalent: "o")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 ShadowBridge", action: #selector(quitApp), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "视图")
+        viewMenu.addItem(withTitle: "刷新界面", action: #selector(reloadWebView), keyEquivalent: "r")
+        viewMenu.addItem(withTitle: "关闭窗口（隐藏到菜单栏）", action: #selector(hideMainWindow), keyEquivalent: "w")
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
+
+        NSApplication.shared.mainMenu = mainMenu
+    }
+
+    // MARK: - Native WKWebView Desktop Window (轻量级独立客户端窗口，不打包 Chromium)
+
+    private func ensureMainWindow() {
+        if mainWindow != nil { return }
+
+        let rect = NSRect(x: 0, y: 0, width: 1060, height: 760)
+        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        let win = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+        win.title = "ShadowBridge"
+        win.minSize = NSSize(width: 720, height: 520)
+        win.center()
+        win.isReleasedWhenClosed = false
+        win.appearance = NSAppearance(named: .darkAqua)
+        win.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.07, blue: 0.13, alpha: 1.0)
+        win.titlebarAppearsTransparent = true
+        win.delegate = self
+
+        let config = WKWebViewConfiguration()
+        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        let wv = WKWebView(frame: win.contentView!.bounds, configuration: config)
+        wv.autoresizingMask = [.width, .height]
+        wv.uiDelegate = self
+        wv.navigationDelegate = self
+        wv.setValue(false, forKey: "drawsBackground")
+
+        win.contentView?.addSubview(wv)
+        self.mainWindow = win
+        self.webView = wv
+
+        if let url = URL(string: apiBase) {
+            wv.load(URLRequest(url: url))
+        }
+    }
+
+    @objc private func showMainWindow() {
+        ensureMainWindow()
+        NSApplication.shared.setActivationPolicy(.regular)
+        if let wv = webView, wv.url == nil, let url = URL(string: apiBase) {
+            wv.load(URLRequest(url: url))
+        }
+        mainWindow?.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func hideMainWindow() {
+        mainWindow?.orderOut(nil)
+        NSApplication.shared.setActivationPolicy(.accessory)
+    }
+
+    @objc private func reloadWebView() {
+        if let url = URL(string: apiBase) {
+            webView?.load(URLRequest(url: url))
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        hideMainWindow()
+        return false
+    }
+
+    // MARK: - WKUIDelegate (原生支持网页内 alert / confirm / prompt，例如设备备注输入)
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "ShadowBridge"
+        alert.informativeText = message
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+        completionHandler()
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "ShadowBridge"
+        alert.informativeText = message
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        completionHandler(alert.runModal() == .alertFirstButtonReturn)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (String?) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "ShadowBridge"
+        alert.informativeText = prompt
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        input.stringValue = defaultText ?? ""
+        alert.accessoryView = input
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn {
+            completionHandler(input.stringValue)
+        } else {
+            completionHandler(nil)
+        }
+    }
+
+    // MARK: - Menu Bar & Backend Process Management
 
     private func updateStatusIcon(online: Bool) {
         guard let button = statusItem.button else { return }
@@ -86,7 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             button.title = online ? "SB●" : "SB"
         }
-        button.toolTip = online ? "ShadowBridge：iPhone 局域网代理运行中" : "ShadowBridge：代理未开启"
+        button.toolTip = online ? "ShadowBridge：代理运行中" : "ShadowBridge：代理未开启"
     }
 
     private func findNodeExecutable() -> String {
@@ -144,6 +285,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var env = ProcessInfo.processInfo.environment
         let extraPath = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PATH"] = extraPath + ":" + (env["PATH"] ?? "")
+        if let resPath = Bundle.main.resourcePath {
+            let bundledCore = "\(resPath)/cores/mihomo"
+            if FileManager.default.isExecutableFile(atPath: bundledCore) {
+                env["SHADOWBRIDGE_MIHOMO_BIN"] = bundledCore
+            }
+        }
         proc.environment = env
 
         if let logHandle = FileHandle(forWritingAtPath: logPath) {
@@ -198,9 +345,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let online = ((decoded?.sharingEnabled == true) || macOn) && (decoded?.coreReady == true)
                 self.updateStatusIcon(online: online)
                 self.rebuildMenu()
-                if openOnReady && decoded != nil && !self.didAutoOpenDashboard {
-                    self.didAutoOpenDashboard = true
-                    self.openDashboard()
+                if openOnReady && decoded != nil && !self.didAutoOpenWindow {
+                    self.didAutoOpenWindow = true
+                    self.showMainWindow()
                 }
             }
         }.resume()
@@ -222,10 +369,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func rebuildMenu() {
         let menu = NSMenu()
+
+        let showWin = NSMenuItem(title: "显示 ShadowBridge 主窗口", action: #selector(showMainWindow), keyEquivalent: "o")
+        showWin.target = self
+        menu.addItem(showWin)
+        menu.addItem(.separator())
+
         if let s = latestStatus {
-            let stateText = s.sharingEnabled
-                ? (s.coreReady ? "● 共享运行中（\(s.nodeCount) 节点）" : "◐ 代理内核启动中…")
-                : "○ iPhone 代理共享已暂停"
+            let stateText = s.coreReady
+                ? "● 内核运行中（\(s.nodeCount) 节点）"
+                : "◐ 代理内核启动中…"
             let header = NSMenuItem(title: stateText, action: nil, keyEquivalent: "")
             header.isEnabled = false
             menu.addItem(header)
@@ -242,7 +395,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             menu.addItem(.separator())
 
-            // 一键优选最快节点
             let autoBest = NSMenuItem(
                 title: isAutoSelecting ? "⏳ 正在测速优选最快节点…" : "⚡ 一键优选最快节点",
                 action: isAutoSelecting ? nil : #selector(autoSelectFastest),
@@ -252,7 +404,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             autoBest.isEnabled = !isAutoSelecting && s.coreReady
             menu.addItem(autoBest)
 
-            // 代理模式子菜单
             let modeRoot = NSMenuItem(title: "代理模式（\(modeDisplayName(s.mihomoMode))）", action: nil, keyEquivalent: "")
             let modeSub = NSMenu()
             for (code, label) in [("rule", "规则分流（推荐）"), ("global", "全局代理"), ("direct", "全局直连")] {
@@ -264,22 +415,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             modeRoot.submenu = modeSub
             menu.addItem(modeRoot)
-
-            menu.addItem(.separator())
-
-            if let bonjourPac = s.bonjourPacUrl, !bonjourPac.isEmpty {
-                let copyBonjourPac = NSMenuItem(title: "复制固定 PAC（.local 防换 IP）", action: #selector(copyBonjourPacAddr), keyEquivalent: "")
-                copyBonjourPac.target = self
-                menu.addItem(copyBonjourPac)
-            }
-
-            let copyProxy = NSMenuItem(title: "复制代理地址：\(s.lanIp):\(s.proxyPort)", action: #selector(copyProxyAddr), keyEquivalent: "")
-            copyProxy.target = self
-            menu.addItem(copyProxy)
-
-            let copyPac = NSMenuItem(title: "复制数字 IP PAC 地址", action: #selector(copyPacAddr), keyEquivalent: "")
-            copyPac.target = self
-            menu.addItem(copyPac)
 
             menu.addItem(.separator())
 
@@ -300,6 +435,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             toggleShare.target = self
             menu.addItem(toggleShare)
+
+            menu.addItem(.separator())
+
+            if let bonjourPac = s.bonjourPacUrl, !bonjourPac.isEmpty {
+                let copyBonjourPac = NSMenuItem(title: "复制固定 PAC（.local 防换 IP）", action: #selector(copyBonjourPacAddr), keyEquivalent: "")
+                copyBonjourPac.target = self
+                menu.addItem(copyBonjourPac)
+            }
+
+            let copyProxy = NSMenuItem(title: "复制代理地址：\(s.lanIp):\(s.proxyPort)", action: #selector(copyProxyAddr), keyEquivalent: "")
+            copyProxy.target = self
+            menu.addItem(copyProxy)
+
+            menu.addItem(.separator())
 
             let switchEngineTitle = s.engineMode == "standalone" ? "切换为：桥接 Clash Verge 模式" : "切换为：独立订阅引擎模式"
             let switchEngine = NSMenuItem(title: switchEngineTitle, action: #selector(toggleEngineMode), keyEquivalent: "")
@@ -328,9 +477,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        let openPanel = NSMenuItem(title: "打开控制台 & 扫码页…", action: #selector(openDashboard), keyEquivalent: "o")
-        openPanel.target = self
-        menu.addItem(openPanel)
+        let openBrowser = NSMenuItem(title: "在外部浏览器打开…", action: #selector(openInBrowser), keyEquivalent: "")
+        openBrowser.target = self
+        menu.addItem(openBrowser)
 
         let quitItem = NSMenuItem(title: "退出 ShadowBridge", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
@@ -366,12 +515,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let s = latestStatus else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString("\(s.lanIp):\(s.proxyPort)", forType: .string)
-    }
-
-    @objc private func copyPacAddr() {
-        guard let s = latestStatus else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(s.pacUrl, forType: .string)
     }
 
     @objc private func copyBonjourPacAddr() {
@@ -412,9 +555,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         postJSON(path: "/api/launch-at-login", payload: ["enabled": !(s.launchAtLogin ?? false)])
     }
 
-    @objc private func openDashboard() {
-        let target = apiBase
-        if let url = URL(string: target) {
+    @objc private func openInBrowser() {
+        if let url = URL(string: apiBase) {
             NSWorkspace.shared.open(url)
         }
     }
